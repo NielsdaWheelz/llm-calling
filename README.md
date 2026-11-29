@@ -1,14 +1,14 @@
 # provider-runtime
 
 Async Python library (`>=3.12`): one standardized contract calling five LLM
-providers — OpenAI, Anthropic, Gemini, xAI (Grok), DeepSeek — plus two
-subscription agent backends (Claude Code and Codex).
+providers — OpenAI, Anthropic, Gemini, xAI (Grok), DeepSeek — plus
+subscription agent backends (Claude Code, Codex, Antigravity ACP).
 Wire handling is rented from three official SDK packages (`openai`,
 `anthropic`, `google-genai`) behind four owned protocol engines; the contract,
 error taxonomy, model registry, retry policy, agent security kernel, and
 observability are owned here.
 
-The package ships two execution contracts:
+The package ships three execution contracts:
 
 - `provider_runtime.ProviderRuntime` turns a typed `GenerateIntent` into one
   terminal `CallOutcome` (or one sequenced event stream), dispatched through a
@@ -16,6 +16,9 @@ The package ships two execution contracts:
 - `provider_runtime.agent_runtime.AgentRuntime` controls one explicitly chosen
   local agent session — shared Codex App Server client or Claude Agent SDK —
   and exposes normalized events plus one terminal result.
+- `provider_runtime.agent_runtime.antigravity_acp.open_or_resume` runs one
+  interactive owner prompt in a stock Antigravity CLI process and observes its
+  ACP stop reason. The caller handles app effects, permissions and recovery.
 
 Callers own prompts, credential resolution, durable history, budgets, and
 orchestration. There is no fallback between providers, models, backends, or

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -116,6 +116,7 @@ class ManagedProcess:
         environment: Mapping[str, str],
         limits: ProcessLimits,
         stdin: StdinMode = "pipe",
+        stdout_line_limit: int = 64 * 1024,
     ) -> ManagedProcess:
         """Spawn one owned process group.
 
@@ -154,6 +155,7 @@ class ManagedProcess:
             stdin=_STDIN_MODES[stdin],
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=stdout_line_limit,
             start_new_session=True,
         )
         return cls(process, limits)
@@ -169,11 +171,13 @@ class ManagedProcess:
     def returncode(self) -> int | None:
         return self._process.returncode
 
-    async def send(self, data: bytes) -> None:
+    async def send(self, data: bytes, *, on_written: Callable[[], None] | None = None) -> None:
         stream = self._process.stdin
         if stream is None or stream.is_closing():
             raise RuntimeError("managed process stdin is closed")
         stream.write(data)
+        if on_written is not None:
+            on_written()
         await stream.drain()
 
     async def wait(self) -> ProcessExit:
