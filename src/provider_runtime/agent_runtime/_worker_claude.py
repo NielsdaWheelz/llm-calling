@@ -10,15 +10,13 @@ import warnings
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
-from ._review_items import block as review_block
-from ._review_items import fork_parts, launch_settings, text_parts, verify_window, visible_text
+from ._review_items import fork_parts, launch_settings
 from ._worker_terminal import WorkerTerminal
 from .claude_sdk import ClaudeSdkAdapter
 from .errors import ProtocolDefect, SdkUnavailable, SessionMismatch
@@ -43,6 +41,7 @@ class ClaudeWorker:
     def __init__(
         self, sdk: ModuleType, client: Any, terminal: WorkerTerminal, thread: str, cwd: Path
     ) -> None:
+        self.history = ClaudeSdkAdapter.session_history(thread, cwd)
         self.thread_id = thread
         self.cwd = cwd
         self.settings: dict[str, Any] = {}
@@ -92,37 +91,8 @@ class ClaudeWorker:
         if source:
             cutoff = os.environ["SKID_REVIEW_CUTOFF"]
             parts = fork_parts("claude", source, cutoff)
-            offset = 0
-            selected = 0
-            reached = False
-            cuts = {p["source"]["turn"]: p["source"]["cutoff"] for p in parts}
-            while not reached:
-                rows = await asyncio.to_thread(_history, source, cwd, offset, 32, cuts)
-                if not rows:
-                    raise SessionMismatch("The bound Claude cutoff is unavailable")
-                for row, turn, closed, _ in rows:
-                    if row.session_id != source:
-                        raise ProtocolDefect("Claude returned a message from a different session")
-                    for i, kind, text in _visible(row):
-                        if (
-                            selected < len(parts)
-                            and parts[selected]["source"]["item"] == f"{row.uuid}/{i}"
-                        ):
-                            bound = parts[selected]["source"]
-                            if (
-                                kind != bound["itemKind"]
-                                or turn != bound["turn"]
-                                or closed != bound["cutoff"]
-                            ):
-                                raise SessionMismatch("The bound Claude item changed")
-                            verify_window(parts[selected], visible_text(text))
-                            selected += 1
-                    if row.uuid == cutoff:
-                        reached = True
-                        break
-                offset += len(rows)
-            if selected != len(parts):
-                raise SessionMismatch("The bound Claude items are unavailable")
+            history = ClaudeSdkAdapter.session_history(source, cwd)
+            await asyncio.to_thread(history.verify, parts)
             fork = await asyncio.to_thread(
                 sdk.fork_session,
                 source,
@@ -254,37 +224,9 @@ class ClaudeWorker:
         return self.settings
 
     async def page(self, cursor: str) -> dict[str, Any]:
-        offset = int(cursor or "0")
-        if offset < 0:
-            raise ValueError("invalid page")
-        rows = await asyncio.to_thread(
-            _history, self.thread_id, self.cwd, offset, 17, self.cutoffs.copy()
+        return await asyncio.to_thread(
+            self.history.page, cursor, self.cutoffs.copy(), self.steer_roots.copy()
         )
-        blocks = []
-        for row, turn, cutoff, steer in rows[:16]:
-            if row.session_id != self.thread_id or row.parent_tool_use_id is not None:
-                continue
-            if not isinstance(row.uuid, str):
-                raise ProtocolDefect("Claude returned a message without an id")
-            if steer and self.steer_roots.get(steer) != turn:
-                cutoff = None
-            for i, kind, text in _visible(row):
-                blocks.append(
-                    review_block(
-                        "claude",
-                        self.thread_id,
-                        turn,
-                        f"{row.uuid}/{i}",
-                        kind,
-                        cutoff,
-                        text,
-                    )
-                )
-        return {
-            "blocks": blocks,
-            "next_cursor": str(offset + 16) if len(rows) > 16 else "",
-            "clipped_before": bool(offset),
-        }
 
     async def steer(self, text: str, action: str) -> str | None:
         root = self.root
@@ -489,75 +431,3 @@ async def _ask(
         )
         answers[prompt] = answer
     return {**parameters, "answers": answers}
-
-
-def _history(
-    thread: str, cwd: Path, offset: int, limit: int, cutoffs: dict[str, str]
-) -> list[tuple[Any, str, str | None, str | None]]:
-    # The pinned SDK's public reader drops mid-turn user prompts. Reuse its
-    # canonical main-chain selection and expose only the original queued text.
-    native = import_module("claude_agent_sdk._internal.sessions")
-    content = native._read_session_file(thread, str(cwd))
-    entries = native._parse_transcript_entries(content) if content else []
-    prompts: dict[str, str] = {}
-    for entry in entries:
-        if entry["type"] != "attachment" or entry.get("sessionId") != thread:
-            continue
-        attachment = entry.get("attachment")
-        if (
-            not isinstance(attachment, dict)
-            or attachment.get("type") != "queued_command"
-            or attachment.get("commandMode") != "prompt"
-            or attachment.get("rowSource") != "local"
-            or attachment.get("hostsOwnTurn") is not True
-        ):
-            continue
-        prompt, source = attachment.get("prompt"), attachment.get("source_uuid")
-        if not isinstance(prompt, str) or not isinstance(source, str):
-            continue
-        entry["type"] = "user"
-        entry["message"] = {"role": "user", "content": prompt}
-        prompts[entry["uuid"]] = source
-    turn = ""
-    proved: dict[str, str] = {}
-    selected = []
-    for n, row in enumerate(native._entries_to_session_messages(entries, None, 0)):
-        steer = prompts.get(row.uuid)
-        content = row.message.get("content")
-        if (
-            row.type == "user"
-            and not steer
-            and (
-                isinstance(content, str)
-                or isinstance(content, list)
-                and any(
-                    isinstance(part, dict) and part.get("type") != "tool_result" for part in content
-                )
-            )
-        ):
-            turn = row.uuid
-        if row.type == "assistant" and cutoffs.get(turn) == row.uuid:
-            proved[turn] = row.uuid
-        if offset <= n < offset + limit:
-            selected.append((row, turn or row.uuid, steer))
-    return [(row, root, proved.get(root), steer) for row, root, steer in selected]
-
-
-def _visible(row: Any):
-    content = row.message.get("content")
-    parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
-    for i, part in enumerate(parts):
-        if not isinstance(part, dict):
-            continue
-        kind = part.get("type")
-        if kind == "text":
-            text = part.get("text")
-            kind = row.type
-        elif kind == "tool_result":
-            text = text_parts(part.get("content"))
-        elif kind == "tool_use":
-            text = part.get("name")
-        else:
-            continue
-        if isinstance(text, str) and text:
-            yield i, kind, text
