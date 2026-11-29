@@ -10,6 +10,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -45,7 +46,7 @@ class ClaudeWorker:
         self.thread_id = thread
         self.cwd = cwd
         self.settings: dict[str, Any] = {}
-        self.item_turn: dict[str, str] = {}
+        self.steer_roots: dict[str, str] = {}
         self.cutoffs: dict[str, str] = {}
         self.sdk = sdk
         self.client = client
@@ -94,13 +95,12 @@ class ClaudeWorker:
             offset = 0
             selected = 0
             reached = False
+            cuts = {p["source"]["turn"]: p["source"]["cutoff"] for p in parts}
             while not reached:
-                rows = await asyncio.to_thread(
-                    sdk.get_session_messages, source, directory=str(cwd), offset=offset, limit=32
-                )
+                rows = await asyncio.to_thread(_history, source, cwd, offset, 32, cuts)
                 if not rows:
                     raise SessionMismatch("The bound Claude cutoff is unavailable")
-                for row in rows:
+                for row, turn, closed, _ in rows:
                     if row.session_id != source:
                         raise ProtocolDefect("Claude returned a message from a different session")
                     for i, kind, text in _visible(row):
@@ -108,7 +108,12 @@ class ClaudeWorker:
                             selected < len(parts)
                             and parts[selected]["source"]["item"] == f"{row.uuid}/{i}"
                         ):
-                            if kind != parts[selected]["source"]["itemKind"]:
+                            bound = parts[selected]["source"]
+                            if (
+                                kind != bound["itemKind"]
+                                or turn != bound["turn"]
+                                or closed != bound["cutoff"]
+                            ):
                                 raise SessionMismatch("The bound Claude item changed")
                             verify_window(parts[selected], visible_text(text))
                             selected += 1
@@ -244,25 +249,25 @@ class ClaudeWorker:
     def root_id(self) -> str | None:
         return self.root.id if self.root else None
 
-    async def page(self, cursor: str) -> dict[str, Any]:
+    async def capture_settings(self) -> dict[str, Any]:
         await self._read_settings(wait=0)
+        return self.settings
+
+    async def page(self, cursor: str) -> dict[str, Any]:
         offset = int(cursor or "0")
         if offset < 0:
             raise ValueError("invalid page")
         rows = await asyncio.to_thread(
-            self.sdk.get_session_messages,
-            self.thread_id,
-            directory=str(self.cwd),
-            limit=17,
-            offset=offset,
+            _history, self.thread_id, self.cwd, offset, 17, self.cutoffs.copy()
         )
         blocks = []
-        for row in rows[:16]:
+        for row, turn, cutoff, steer in rows[:16]:
             if row.session_id != self.thread_id or row.parent_tool_use_id is not None:
                 continue
             if not isinstance(row.uuid, str):
                 raise ProtocolDefect("Claude returned a message without an id")
-            turn = self.item_turn.get(row.uuid) or row.uuid
+            if steer and self.steer_roots.get(steer) != turn:
+                cutoff = None
             for i, kind, text in _visible(row):
                 blocks.append(
                     review_block(
@@ -271,7 +276,7 @@ class ClaudeWorker:
                         turn,
                         f"{row.uuid}/{i}",
                         kind,
-                        self.cutoffs.get(turn) if self.settings["settings_digest"] else None,
+                        cutoff,
                         text,
                     )
                 )
@@ -387,11 +392,16 @@ class ClaudeWorker:
             if message.get("session_id") != self.thread_id:
                 raise ProtocolDefect("Claude changed sessions during an input")
             root.admitted(root.id)
-            self.item_turn[root.id] = root.id
-            if isinstance(native_id, str):
-                self.item_turn[native_id] = root.id
-                if kind == "assistant":
-                    root.last_assistant = native_id
+        # Some top-level assistant/tool blocks omit user_message_uuids. The
+        # correlated result closes the turn; history independently proves this
+        # candidate closing UUID descends from the same user on the main chain.
+        if (
+            kind == "assistant"
+            and message.get("session_id") == self.thread_id
+            and message.get("parent_tool_use_id") is None
+            and isinstance(native_id, str)
+        ):
+            root.last_assistant = native_id
         if (
             kind in ("assistant", "result")
             and root.pending_steer is not None
@@ -401,7 +411,7 @@ class ClaudeWorker:
         ):
             if root.steer_receipt is not None and not root.steer_receipt.done():
                 root.steer_receipt.set_result(root.id)
-            self.item_turn[root.pending_steer] = root.id
+            self.steer_roots[root.pending_steer] = root.id
             root.steers.add(root.pending_steer)
             root.pending_steer = None
             root.settled = None
@@ -479,6 +489,58 @@ async def _ask(
         )
         answers[prompt] = answer
     return {**parameters, "answers": answers}
+
+
+def _history(
+    thread: str, cwd: Path, offset: int, limit: int, cutoffs: dict[str, str]
+) -> list[tuple[Any, str, str | None, str | None]]:
+    # The pinned SDK's public reader drops mid-turn user prompts. Reuse its
+    # canonical main-chain selection and expose only the original queued text.
+    native = import_module("claude_agent_sdk._internal.sessions")
+    content = native._read_session_file(thread, str(cwd))
+    entries = native._parse_transcript_entries(content) if content else []
+    prompts: dict[str, str] = {}
+    for entry in entries:
+        if entry["type"] != "attachment" or entry.get("sessionId") != thread:
+            continue
+        attachment = entry.get("attachment")
+        if (
+            not isinstance(attachment, dict)
+            or attachment.get("type") != "queued_command"
+            or attachment.get("commandMode") != "prompt"
+            or attachment.get("rowSource") != "local"
+            or attachment.get("hostsOwnTurn") is not True
+        ):
+            continue
+        prompt, source = attachment.get("prompt"), attachment.get("source_uuid")
+        if not isinstance(prompt, str) or not isinstance(source, str):
+            continue
+        entry["type"] = "user"
+        entry["message"] = {"role": "user", "content": prompt}
+        prompts[entry["uuid"]] = source
+    turn = ""
+    proved: dict[str, str] = {}
+    selected = []
+    for n, row in enumerate(native._entries_to_session_messages(entries, None, 0)):
+        steer = prompts.get(row.uuid)
+        content = row.message.get("content")
+        if (
+            row.type == "user"
+            and not steer
+            and (
+                isinstance(content, str)
+                or isinstance(content, list)
+                and any(
+                    isinstance(part, dict) and part.get("type") != "tool_result" for part in content
+                )
+            )
+        ):
+            turn = row.uuid
+        if row.type == "assistant" and cutoffs.get(turn) == row.uuid:
+            proved[turn] = row.uuid
+        if offset <= n < offset + limit:
+            selected.append((row, turn or row.uuid, steer))
+    return [(row, root, proved.get(root), steer) for row, root, steer in selected]
 
 
 def _visible(row: Any):

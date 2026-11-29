@@ -41,7 +41,11 @@ class CodexWorker:
         self.thread = thread
         self.terminal = terminal
         self.effort = effort
-        self.settings: dict[str, Any] = {}
+        self.effective = dict(thread.settings)
+        metadata = self.effective["thread"]
+        if isinstance(metadata, dict):
+            self.effective["environments"] = metadata.get("environments")
+        self.rerouted = False
         self.starting: asyncio.Future[CodexTurn | None] | None = None
         self.root_id: str | None = None
         self.unowned: str | None = None
@@ -82,6 +86,8 @@ class CodexWorker:
                 "features.wake_on_agent_messages": False,
                 "features.in_app_local_automation": False,
             }
+            if effort:
+                config["model_reasoning_effort"] = effort
             if reply := os.getenv("SKID_REPLY_TO"):
                 config["shell_environment_policy.set.SKID_REPLY_TO"] = reply
             settings: dict[str, object] = dict(
@@ -112,55 +118,17 @@ class CodexWorker:
             else:
                 thread = await client.thread_start(**settings)
             worker = cls(client, thread, terminal, effort)
-            reported = thread.settings
-            config_read = await client.request(
-                "config/read", {"cwd": str(cwd), "includeLayers": False}
-            )
-            if not isinstance(config_read, dict):
-                raise ProtocolDefect("Codex did not return its effective config")
-            tools = {}
-            cursor = None
-            while True:
-                inventories = await client.request(
-                    "mcpServerStatus/list",
-                    {
-                        "threadId": thread.id,
-                        "limit": 1,
-                        "cursor": cursor,
-                        "detail": "toolsAndAuthOnly",
-                    },
-                )
-                if not isinstance(inventories, dict):
-                    raise ProtocolDefect("Codex did not return its tool inventory")
-                for server in inventories["data"]:
-                    tools[server["name"]] = server["tools"]
-                cursor = inventories.get("nextCursor")
-                if not cursor:
-                    break
-            config_tools = {
-                k: config_read["config"].get(k)
-                for k in ("mcp_servers", "features", "plugins", "tools", "apps", "permissions")
-            }
-            restrictions = {
-                k: reported.get(k)
-                for k in (
-                    "modelProvider",
-                    "approvalPolicy",
-                    "approvalsReviewer",
-                    "sandbox",
-                    "activePermissionProfile",
-                    "runtimeWorkspaceRoots",
-                    "disabledPluginIds",
-                )
-            }
-            worker.settings = launch_settings(
-                cwd,
-                cast(str, reported["model"]),
-                effort or cast(str | None, reported.get("reasoningEffort")),
-                [restrictions, config_tools, tools],
-            )
-            if source and os.environ["SKID_REVIEW_SETTINGS"] != worker.settings["settings_digest"]:
-                raise SessionMismatch("The source profile, model, tools or permissions changed")
+            if source:
+                deadline = asyncio.get_running_loop().time() + 5
+                while True:
+                    actual = await worker.capture_settings()
+                    if os.environ["SKID_REVIEW_SETTINGS"] == actual["settings_digest"]:
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise SessionMismatch(
+                            "The source profile, model, tools or permissions changed"
+                        )
+                    await asyncio.sleep(0.2)
             yield worker
 
     @property
@@ -170,12 +138,94 @@ class CodexWorker:
     async def page(self, cursor: str) -> dict[str, Any]:
         return await _page(self.client, self.thread.id, cursor)
 
+    async def capture_settings(self) -> dict[str, Any]:
+        # The owning reader consumes native settings notifications during a
+        # turn. At idle, drain them before and after the inventory round trips.
+        self.busy()
+        reported = self.effective
+        cwd = Path(str(reported["cwd"]))
+        config_read = await self.client.request(
+            "config/read", {"cwd": str(cwd), "includeLayers": False}
+        )
+        if not isinstance(config_read, dict):
+            raise ProtocolDefect("Codex did not return its effective config")
+        tools = {}
+        cursor = None
+        while True:
+            inventories = await self.client.request(
+                "mcpServerStatus/list",
+                {
+                    "threadId": self.thread.id,
+                    "limit": 1,
+                    "cursor": cursor,
+                    "detail": "toolsAndAuthOnly",
+                },
+            )
+            if not isinstance(inventories, dict):
+                raise ProtocolDefect("Codex did not return its tool inventory")
+            for server in inventories["data"]:
+                tools[server["name"]] = server["tools"]
+            cursor = inventories.get("nextCursor")
+            if not cursor:
+                break
+        config_tools = {
+            k: config_read["config"].get(k)
+            for k in ("mcp_servers", "features", "plugins", "tools", "apps", "permissions")
+        }
+        self.busy()
+        restrictions = {
+            k: reported.get(k)
+            for k in (
+                "modelProvider",
+                "approvalPolicy",
+                "approvalsReviewer",
+                "sandbox",
+                "activePermissionProfile",
+                "runtimeWorkspaceRoots",
+                "disabledPluginIds",
+                "environments",
+            )
+        }
+        settings = launch_settings(
+            cwd,
+            cast(str, reported["model"]),
+            cast(str | None, reported.get("reasoningEffort")),
+            [restrictions, config_tools, tools],
+        )
+        if self.rerouted or cwd != Path(str(reported["cwd"])):
+            settings["settings_digest"] = ""
+        return settings
+
+    def _observe_settings(self, message: CodexNotification) -> None:
+        if message.params.get("threadId") != self.thread.id:
+            return
+        if message.method == "model/rerouted":
+            # A provider-selected safety route has no reproducible launch grant.
+            self.rerouted = True
+        elif message.method == "thread/settings/updated":
+            values = message.params["threadSettings"]
+            if not isinstance(values, dict):
+                raise ProtocolDefect("Codex returned invalid native thread settings")
+            for key in (
+                "model",
+                "modelProvider",
+                "approvalPolicy",
+                "approvalsReviewer",
+                "cwd",
+                "activePermissionProfile",
+                "disabledPluginIds",
+                "environments",
+            ):
+                self.effective[key] = values.get(key)
+            self.effective["reasoningEffort"] = values.get("effort")
+            self.effective["sandbox"] = values["sandboxPolicy"]
+
     async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome:
         starting: asyncio.Future[CodexTurn | None] = asyncio.get_running_loop().create_future()
+        if self.busy():
+            return Outcome("failed", "busy")
         self.starting = starting
         try:
-            if self.busy():
-                return Outcome("failed", "busy")
             marker = str(uuid4())
             try:
                 response = await self.client.request(
@@ -218,9 +268,10 @@ class CodexWorker:
         return self.client.usable
 
     def busy(self) -> bool:
-        if self.connected and self.root_id is None:
+        if self.connected and self.starting is None:
             for pending in self.client.take_pending_messages():
                 if isinstance(pending, CodexNotification):
+                    self._observe_settings(pending)
                     self._observe_unowned(pending)
         return self.unowned is not None
 
@@ -302,6 +353,7 @@ class CodexWorker:
                         continue
                     if not isinstance(message, CodexNotification):
                         continue
+                    self._observe_settings(message)
                     if message.method == "serverRequest/resolved":
                         request = requests.pop(cast(CodexRequestId, params.get("requestId")))
                         if request is not None:
