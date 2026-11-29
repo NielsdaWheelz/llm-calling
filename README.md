@@ -203,6 +203,8 @@ per-thread tool declarations alone do not establish containment.
 The full
 living contract is [docs/agent-runtime.md](docs/agent-runtime.md).
 
+for jarvis, nexus, and skid, see [antigravity subscription use and account risk](docs/antigravity-subscription.md).
+
 Codex selection is catalog-bound: query
 `AgentRuntime.model_catalog(backend="codex", transport="sdk", auth=auth)`, then submit a
 `CodexCatalogSessionRequest` with the exact model key, reasoning key,
