@@ -143,6 +143,7 @@ class CodexWorker:
                     "approvalsReviewer",
                     "sandbox",
                     "activePermissionProfile",
+                    "runtimeWorkspaceRoots",
                     "disabledPluginIds",
                 )
             }
@@ -152,6 +153,8 @@ class CodexWorker:
                 effort or cast(str | None, reported.get("reasoningEffort")),
                 [restrictions, config_tools, tools],
             )
+            if source and os.environ["SKID_REVIEW_SETTINGS"] != worker.settings["settings_digest"]:
+                raise SessionMismatch("The source profile, model, tools or permissions changed")
             yield worker
 
     @property

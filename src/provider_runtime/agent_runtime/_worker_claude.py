@@ -159,31 +159,10 @@ class ClaudeWorker:
             raise SdkUnavailable("Claude worker could not start its native session") from None
         try:
             worker = cls(sdk, client, terminal, thread, cwd)
-            # The SDK exposes initialization and tool inventory. Its private control is
-            # the native source for applied model, effort and resolved permission rules.
-            init = await client.get_server_info()
-            effective = await client._query._send_control_request({"subtype": "get_settings"})
-            details = effective["effective"]
-            applied = effective["applied"]
-            status = await client.get_mcp_status()
-            mcp = {server["name"]: server.get("config") for server in status["mcpServers"]}
-            restrictions = {
-                key: details.get(key)
-                for key in (
-                    "permissions",
-                    "sandbox",
-                    "enabledPlugins",
-                    "hooks",
-                    "allowedMcpServers",
-                    "deniedMcpServers",
-                )
-            }
-            worker.settings = launch_settings(
-                cwd,
-                applied["model"],
-                applied.get("effort"),
-                [init["current_permission_mode"], init["sandbox_enabled"], restrictions, mcp],
-            )
+            if source:
+                await worker._read_settings(wait=5)
+                if os.environ["SKID_REVIEW_SETTINGS"] != worker.settings["settings_digest"]:
+                    raise SessionMismatch("The source profile, model, tools or permissions changed")
             async with asyncio.TaskGroup() as group:
                 receiver = group.create_task(worker._receive())
                 try:
@@ -192,6 +171,60 @@ class ClaudeWorker:
                     receiver.cancel()
         finally:
             await client.disconnect()
+
+    async def _read_settings(self, *, wait: float) -> None:
+        # The SDK exposes initialization and tool inventory. Its private control is
+        # the native source for applied model, effort and resolved permission rules.
+        init = await self.client.get_server_info()
+        effective = await self.client._query._send_control_request({"subtype": "get_settings"})
+        details = effective["effective"]
+        applied = effective["applied"]
+        # Servers register asynchronously at startup. Configured names alone
+        # cannot establish that a child has the same callable tools.
+        restrictions = {
+            key: details.get(key)
+            for key in (
+                "permissions",
+                "sandbox",
+                "enabledPlugins",
+                "hooks",
+                "allowedMcpServers",
+                "deniedMcpServers",
+            )
+        }
+        deadline = asyncio.get_running_loop().time() + wait
+        while True:
+            servers = (await self.client.get_mcp_status())["mcpServers"]
+            pending = any(s["status"] == "pending" for s in servers)
+            mcp = {
+                s["name"]: [
+                    s["status"],
+                    s.get("config"),
+                    sorted(s.get("tools", []), key=lambda tool: tool["name"]),
+                ]
+                for s in servers
+            }
+            self.settings = launch_settings(
+                self.cwd,
+                applied["model"],
+                applied.get("effort"),
+                [
+                    init["claude_code_version"],
+                    init["current_permission_mode"],
+                    init["sandbox_enabled"],
+                    restrictions,
+                    mcp,
+                ],
+            )
+            if not pending and (
+                not wait or self.settings["settings_digest"] == os.environ["SKID_REVIEW_SETTINGS"]
+            ):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                if pending:
+                    self.settings["settings_digest"] = ""
+                return
+            await asyncio.sleep(0.2)
 
     async def _send(self, prompt: str, text: str) -> None:
         async def _input() -> AsyncIterator[dict[str, Any]]:
@@ -212,6 +245,7 @@ class ClaudeWorker:
         return self.root.id if self.root else None
 
     async def page(self, cursor: str) -> dict[str, Any]:
+        await self._read_settings(wait=0)
         offset = int(cursor or "0")
         if offset < 0:
             raise ValueError("invalid page")
@@ -237,7 +271,7 @@ class ClaudeWorker:
                         turn,
                         f"{row.uuid}/{i}",
                         kind,
-                        self.cutoffs.get(turn),
+                        self.cutoffs.get(turn) if self.settings["settings_digest"] else None,
                         text,
                     )
                 )

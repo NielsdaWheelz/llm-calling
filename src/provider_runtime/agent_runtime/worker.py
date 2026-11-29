@@ -187,7 +187,7 @@ class Worker:
 
     def _record(self, action: str, state: str, *, root: str = "", reason: str = "") -> None:
         self.inputs.settle(action, state, root=root, reason=reason)
-        if state in ("accepted", "steered"):
+        if state in ("accepted", "steered") and self.inputs.entries[action].get("want_result"):
             self.review_actions.append(action)
         if event := self.review_changed.get(action):
             event.set()
@@ -392,9 +392,11 @@ class Worker:
                         "brief",
                         "observed_root",
                         "editor_revision",
+                        "want_result",
                     }
                     and _valid_uuid(action)
                     and _valid_brief(brief)
+                    and isinstance(request.get("want_result", False), bool)
                     and mode in ("insert", "direct", "queue")
                 ):
                     response = await self._review_input(request)

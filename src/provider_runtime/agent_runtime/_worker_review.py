@@ -62,6 +62,8 @@ class ReviewInputs:
             "state": "claimed",
             "thread": request["thread"],
         }
+        if request.get("want_result") is True:
+            entry["want_result"] = True
         if request["mode"] == "queue":
             entry.update(state="queued", payload=request["brief"], queued=True)
         self.save()

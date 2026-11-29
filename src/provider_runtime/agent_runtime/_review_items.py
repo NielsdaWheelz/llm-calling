@@ -90,7 +90,4 @@ def launch_settings(
     digest = hashlib.sha256(
         json.dumps([settings, authority], sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    if expected := os.getenv("SKID_REVIEW_SETTINGS"):
-        if digest != expected:
-            raise SessionMismatch("The source profile, model, tools or permissions changed")
     return {**settings, "settings_digest": digest}
