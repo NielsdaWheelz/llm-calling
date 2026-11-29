@@ -11,21 +11,28 @@ import shutil
 import signal
 import socket
 import sys
-import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
-from uuid import UUID
+from typing import Any, Literal, Protocol
+from uuid import UUID, uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
+from ._worker_review import ReviewInputs, replace_file
 from .errors import AgentRuntimeDefect, AgentRuntimeError
 
 _BRIEF_BYTES = 32 * 1024
 _WIRE_BYTES = 6 * _BRIEF_BYTES + 1024  # The private JSON hop can escape every input byte.
 type JobState = Literal["answered", "failed", "interrupted", "unknown"]
 type Control = Literal["steer", "interrupt"]
-LAUNCH_ENVIRONMENT = ("SKID_MANAGED_SOCKET", "SKID_MANAGED_RESULTS", "SKID_MANAGED_PROVIDER")
+LAUNCH_ENVIRONMENT = (
+    "SKID_MANAGED_SOCKET",
+    "SKID_MANAGED_RESULTS",
+    "SKID_MANAGED_PROVIDER",
+    "SKID_REVIEW_THREAD",
+    "SKID_REVIEW_CUTOFF",
+    "SKID_REVIEW_EVIDENCE",
+)
 
 
 @dataclass(frozen=True)
@@ -57,9 +64,14 @@ class Provider(Protocol):
     @property
     def connected(self) -> bool: ...
     def busy(self) -> bool: ...
-    async def run(self, text: str) -> Outcome: ...
-    async def steer(self, text: str) -> bool: ...
-    async def interrupt(self) -> None: ...
+    @property
+    def thread_id(self) -> str: ...
+    @property
+    def root_id(self) -> str | None: ...
+    async def page(self, cursor: str) -> dict[str, Any]: ...
+    async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome: ...
+    async def steer(self, text: str, action: str) -> str | None: ...
+    async def interrupt(self, expected: str | None = None) -> None: ...
 
 
 class Worker:
@@ -72,12 +84,18 @@ class Worker:
         self.turn: asyncio.Task[None] | None = None
         self.controls: dict[Control, asyncio.Task[None]] = {}
         self.job: str | None = None
+        self.inputs: ReviewInputs
+        self.review_actions: list[str] = []
+        self.queue_wake: asyncio.TimerHandle | None = None
+        self.rollover: tuple[str, str, float] | None = None
+        self.review_changed: dict[str, asyncio.Event] = {}
         self.fenced: set[str] = set()
         self.finished = asyncio.Event()
         self.closed = asyncio.Event()
 
     async def serve(self, path: Path, provider: Provider) -> None:
         self.provider = provider
+        self.inputs = ReviewInputs(self.results / f"{path.name}.review")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(path))
             try:
@@ -102,6 +120,8 @@ class Worker:
                         await asyncio.gather(*all_tasks, return_exceptions=True)
                         self.finished.set()
             finally:
+                if self.queue_wake:
+                    self.queue_wake.cancel()
                 path.unlink(missing_ok=True)
 
     def input(self, text: str) -> None:
@@ -118,6 +138,10 @@ class Worker:
             or (job is not None and job in self.fenced)
         ):
             return "unavailable"
+        idle = self.turn is None
+        self._drain_queue()
+        if idle and self.turn is not None:
+            return "busy"
         if self.terminal.interaction:
             return "dialog"
         if self.controls:
@@ -126,7 +150,7 @@ class Worker:
             if job is not None:
                 return "busy"
             self.controls["steer"] = asyncio.create_task(
-                self._control("steer", lambda: self.provider.steer(text))
+                self._control("steer", lambda: self.provider.steer(text, str(uuid4())))
             )
             return "accepted"
         if self.provider.busy():
@@ -146,31 +170,131 @@ class Worker:
                 self._control("interrupt", self.provider.interrupt)
             )
 
-    async def _control(
-        self, name: Control, operation: Callable[[], Awaitable[bool | None]]
-    ) -> None:
+    async def _control(self, name: Control, operation: Callable[[], Awaitable[str | None]]) -> None:
         try:
             result = await operation()
-            if result is False:
+            if name == "steer" and result is None:
                 self.terminal.show("steer refused · the turn ended")
-        except (AgentRuntimeError, AgentRuntimeDefect, OSError):
+        except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
             self.terminal.show("provider control unconfirmed")
         finally:
             del self.controls[name]
+            self._drain_queue()
 
-    async def _turn(self, text: str) -> None:
+    def _record(self, action: str, state: str, *, root: str = "", reason: str = "") -> None:
+        self.inputs.settle(action, state, root=root, reason=reason)
+        if state in ("accepted", "steered"):
+            self.review_actions.append(action)
+        if event := self.review_changed.get(action):
+            event.set()
+
+    def _drain_queue(self) -> None:
+        if self.queue_wake:
+            self.queue_wake.cancel()
+            self.queue_wake = None
+        if self.turn is not None or self.controls or self.closed.is_set():
+            return
+        for action, entry in self.inputs.entries.items():
+            if entry["state"] != "queued":
+                continue
+            if self.terminal.interaction or self.provider.busy():
+                # No worker-owned turn will wake us for an unsolicited provider root.
+                self.queue_wake = asyncio.get_running_loop().call_later(0.25, self._drain_queue)
+                return
+            if not self.provider.connected or entry["thread"] != self.provider.thread_id:
+                self._record(action, "refused", reason="target_changed")
+                continue
+            text = entry["payload"]
+            self._record(action, "claimed")  # custody persists through provider admission
+            self.finished = asyncio.Event()
+            self.turn = asyncio.create_task(self._turn(text, action))
+            return
+
+    async def _review_steer(self, text: str, action: str, deadline: float) -> None:
+        try:
+            root = await self.provider.steer(text, action)
+            if root:
+                self._record(action, "steered", root=root)
+            elif deadline and not self.provider.root_id and self.turn is not None:
+                self.rollover = (action, text, deadline)
+            else:
+                self._record(action, "refused", reason="turn_ended")
+        except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
+            self._record(action, "unknown")
+        finally:
+            self.controls.pop("steer")
+            self._drain_queue()
+
+    async def _review_input(self, request: dict[str, Any]) -> dict[str, Any]:
+        action, mode = request["action_id"], request["mode"]
+        entry, fresh = self.inputs.reserve(request)
+        if not fresh:
+            return self.inputs.receipt(entry)
+        if (
+            request["thread"] != self.provider.thread_id
+            or not self.provider.connected
+            or self.closed.is_set()
+        ):
+            self._record(action, "refused", reason="target_changed")
+        elif mode == "queue":
+            self._drain_queue()
+            return {"state": "queued"}
+        elif self.terminal.interaction:
+            self._record(action, "refused", reason="dialog")
+        elif mode == "insert":
+            if self.terminal.insert(request.get("editor_revision", -1), request["brief"]):
+                self._record(action, "inserted")
+            else:
+                self._record(action, "refused", reason="editor_changed")
+        elif self.controls or (self.turn is None and self.provider.busy()):
+            self._record(action, "refused", reason="busy")
+        else:
+            event = self.review_changed[action] = asyncio.Event()
+            if self.turn is None:
+                self.finished = asyncio.Event()
+                self.turn = asyncio.create_task(self._turn(request["brief"], action))
+            else:
+                self.controls["steer"] = asyncio.create_task(
+                    self._review_steer(
+                        request["brief"], action, asyncio.get_running_loop().time() + 25
+                    )
+                )
+            try:
+                async with asyncio.timeout(25):
+                    await event.wait()
+            except TimeoutError:
+                pass
+            finally:
+                self.review_changed.pop(action)
+        return self.inputs.receipt(entry)
+
+    async def _turn(self, text: str, action: str | None = None) -> None:
         job = self.job
         try:
             self.terminal.show("working…")
             try:
+
+                def admitted(root: str) -> None:
+                    if action and self.inputs.entries[action]["state"] == "claimed":
+                        self._record(action, "accepted", root=root)
+
                 outcome = (
-                    await self.provider.run(text)
+                    await self.provider.run(text, admitted)
                     if self.provider.connected
                     else Outcome("failed", "unavailable")
                 )
             except (AgentRuntimeError, AgentRuntimeDefect, OSError):
                 outcome = Outcome("unknown", "provider_lost")
                 self.closed.set()
+            if action and self.inputs.entries[action]["state"] == "claimed":
+                if outcome.reason in ("busy", "provider_refused", "unavailable"):
+                    self._record(action, "refused", reason=outcome.reason)
+                else:
+                    self._record(action, "unknown")
+            if steer := self.controls.get("steer"):
+                await asyncio.shield(steer)
+            for review_action in self.review_actions:
+                _seal(self.results / f"{review_action}.result", outcome)
             if job is not None:
                 _seal(self.results / f"{job}.result", outcome)
             if outcome.answer:
@@ -185,7 +309,30 @@ class Worker:
         finally:
             self.turn = None
             self.job = None
+            self.review_actions.clear()
             self.finished.set()
+            self._drain_queue()
+            if self.rollover:
+                pending, brief, deadline = self.rollover
+                self.rollover = None
+                if (
+                    asyncio.get_running_loop().time() >= deadline
+                    or self.closed.is_set()
+                    or not self.provider.connected
+                    or self.terminal.interaction
+                    or self.controls
+                    or self.provider.thread_id != self.inputs.entries[pending]["thread"]
+                ):
+                    self._record(pending, "refused", reason="turn_ended")
+                elif self.turn is not None:
+                    self.controls["steer"] = asyncio.create_task(
+                        self._review_steer(brief, pending, 0)
+                    )
+                elif not self.provider.busy():
+                    self.finished = asyncio.Event()
+                    self.turn = asyncio.create_task(self._turn(brief, pending))
+                else:
+                    self._record(pending, "refused", reason="busy")
 
     async def request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -194,7 +341,7 @@ class Worker:
             if not isinstance(request, dict):
                 return
             match request:
-                case {"op": "status"} if request.keys() == {"op"}:
+                case {"op": op} if op in ("status", "review-controls") and request.keys() == {"op"}:
                     interaction = self.terminal.interaction
                     state = (
                         "unavailable"
@@ -208,6 +355,82 @@ class Worker:
                     response = {"state": state, "draft": self.terminal.draft}
                     if interaction:
                         response["interaction"] = interaction
+                    if op == "review-controls":
+                        modes = (
+                            []
+                            if state == "unavailable"
+                            else ["queue"]
+                            if interaction
+                            else ["insert", "direct", "queue"]
+                        )
+                        response.update(
+                            thread=self.provider.thread_id,
+                            current_root=self.provider.root_id or "",
+                            available_modes=modes,
+                            editor_revision=self.terminal.revision,
+                        )
+                case {
+                    "op": "review-input",
+                    "action_id": str(action),
+                    "thread": str(),
+                    "mode": mode,
+                    "brief": str(brief),
+                } if (
+                    not request.keys()
+                    - {
+                        "op",
+                        "action_id",
+                        "thread",
+                        "mode",
+                        "brief",
+                        "observed_root",
+                        "editor_revision",
+                    }
+                    and _valid_uuid(action)
+                    and _valid_brief(brief)
+                    and mode in ("insert", "direct", "queue")
+                ):
+                    response = await self._review_input(request)
+                case {"op": op, "action_id": str(action), "thread": str(thread)} if op in (
+                    "review-receipt",
+                    "review-stop",
+                ) and _valid_uuid(action):
+                    entry = self.inputs.entries.get(action)
+                    if entry is None:
+                        response = {"state": "missing"}
+                    elif thread != entry["thread"]:
+                        response = {"state": "refused", "reason": "target_changed"}
+                    elif op == "review-receipt":
+                        response = self.inputs.receipt(entry)
+                    elif (
+                        self.turn is not None
+                        and request.get("observed_root")
+                        and request["observed_root"]
+                        == entry.get("actual_root")
+                        == self.provider.root_id
+                        and thread == self.provider.thread_id
+                        and "interrupt" not in self.controls
+                    ):
+                        stop = asyncio.create_task(
+                            self.provider.interrupt(request["observed_root"])
+                        )
+                        self.controls["interrupt"] = stop
+                        try:
+                            await stop
+                            response = {"state": "stopped"}
+                        except ValueError:
+                            response = {"state": "refused", "reason": "turn_ended"}
+                        except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
+                            response = {"state": "unknown"}
+                        finally:
+                            self.controls.pop("interrupt")
+                            self._drain_queue()
+                    else:
+                        response = {"state": "refused", "reason": "turn_ended"}
+                case {"op": "review_page"} if not request.keys() - {"op", "cursor"}:
+                    response = await self.provider.page(request.get("cursor", ""))
+                    if len(json.dumps(response, ensure_ascii=False).encode()) > 1024 * 1024:
+                        response = {"state": "oversize"}
                 case {"op": "submit", "job_id": str(job), "brief": str(brief)} if (
                     request.keys() == {"op", "job_id", "brief"}
                     and _valid_uuid(job)
@@ -293,24 +516,20 @@ def _seal(path: Path, outcome: Outcome) -> None:
         "sha256": hashlib.sha256(answer).hexdigest(),
         **({"reason": outcome.reason} if outcome.reason else {}),
     }
-    descriptor, name = tempfile.mkstemp(prefix=".result.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(json.dumps(header, separators=(",", ":")).encode("utf-8") + b"\n")
-            stream.write(answer)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    replace_file(path, json.dumps(header, separators=(",", ":")).encode() + b"\n", answer)
 
 
 async def _run(options: argparse.Namespace) -> None:
+    if (
+        len(
+            {
+                bool(os.getenv(key))
+                for key in ("SKID_REVIEW_THREAD", "SKID_REVIEW_CUTOFF", "SKID_REVIEW_EVIDENCE")
+            }
+        )
+        != 1
+    ):
+        raise ValueError("an inclusive fork requires a source thread and a cutoff")
     worker = Worker(options.results)
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGHUP, signal.SIGTERM):

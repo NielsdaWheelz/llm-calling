@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any
 from uuid import uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
+from ._review_items import block as review_block
+from ._review_items import fork_parts, text_parts, verify_window
 from ._worker_terminal import WorkerTerminal
 from .claude_sdk import ClaudeSdkAdapter
 from .errors import ProtocolDefect, SdkUnavailable
@@ -25,6 +28,9 @@ from .worker import LAUNCH_ENVIRONMENT, Outcome
 class _Root:
     result: asyncio.Future[Outcome]
     deadline: asyncio.Timeout
+    admitted: Callable[[str], None]
+    steer_receipt: asyncio.Future[str | None] | None = None
+    last_assistant: str | None = None
     id: str = field(default_factory=lambda: str(uuid4()))
     pending_steer: str | None = None
     steers: set[str] = field(default_factory=set)
@@ -33,7 +39,13 @@ class _Root:
 
 
 class ClaudeWorker:
-    def __init__(self, sdk: ModuleType, client: Any, terminal: WorkerTerminal) -> None:
+    def __init__(
+        self, sdk: ModuleType, client: Any, terminal: WorkerTerminal, thread: str, cwd: Path
+    ) -> None:
+        self.thread_id = thread
+        self.cwd = cwd
+        self.item_turn: dict[str, str] = {}
+        self.cutoffs: dict[str, str] = {}
         self.sdk = sdk
         self.client = client
         self.terminal = terminal
@@ -73,7 +85,50 @@ class ClaudeWorker:
                 else sdk.PermissionResultDeny(message="permission denied by the owner")
             )
 
+        source = os.getenv("SKID_REVIEW_THREAD")
+        thread = str(uuid4())
+        if source:
+            cutoff = os.environ["SKID_REVIEW_CUTOFF"]
+            parts = fork_parts("claude", source, cutoff)
+            offset = 0
+            selected = 0
+            reached = False
+            while not reached:
+                rows = await asyncio.to_thread(
+                    sdk.get_session_messages, source, directory=str(cwd), offset=offset, limit=32
+                )
+                if not rows:
+                    raise ProtocolDefect("The bound Claude cutoff is unavailable")
+                for row in rows:
+                    if row.session_id != source:
+                        raise ProtocolDefect("Claude returned a message from a different session")
+                    for i, kind, text in _visible(row):
+                        if (
+                            selected < len(parts)
+                            and parts[selected]["source"]["item"] == f"{row.uuid}/{i}"
+                        ):
+                            if kind != parts[selected]["source"]["itemKind"]:
+                                raise ProtocolDefect("The bound Claude item changed")
+                            verify_window(parts[selected], text)
+                            selected += 1
+                    if row.uuid == cutoff:
+                        reached = True
+                        break
+                offset += len(rows)
+            if selected != len(parts):
+                raise ProtocolDefect("The bound Claude items are unavailable")
+            fork = await asyncio.to_thread(
+                sdk.fork_session,
+                source,
+                directory=str(cwd),
+                up_to_message_id=os.environ["SKID_REVIEW_CUTOFF"],
+            )
+            thread = fork.session_id
+            if thread == source:
+                raise ProtocolDefect("Claude returned the source session from a fork")
         options = sdk.ClaudeAgentOptions(
+            session_id=None if source else thread,
+            resume=thread if source else None,
             cli_path=executable,
             cwd=cwd,
             model=model,
@@ -102,7 +157,7 @@ class ClaudeWorker:
         except sdk.ClaudeSDKError:
             raise SdkUnavailable("Claude worker could not start its native session") from None
         try:
-            worker = cls(sdk, client, terminal)
+            worker = cls(sdk, client, terminal, thread, cwd)
             async with asyncio.TaskGroup() as group:
                 receiver = group.create_task(worker._receive())
                 try:
@@ -126,16 +181,60 @@ class ClaudeWorker:
         except self.sdk.ClaudeSDKError:
             raise SdkUnavailable("Claude worker lost its native session") from None
 
-    async def steer(self, text: str) -> bool:
+    @property
+    def root_id(self) -> str | None:
+        return self.root.id if self.root else None
+
+    async def page(self, cursor: str) -> dict[str, Any]:
+        offset = int(cursor or "0")
+        if offset < 0:
+            raise ValueError("invalid page")
+        rows = await asyncio.to_thread(
+            self.sdk.get_session_messages,
+            self.thread_id,
+            directory=str(self.cwd),
+            limit=17,
+            offset=offset,
+        )
+        blocks = []
+        for row in rows[:16]:
+            if row.session_id != self.thread_id or row.parent_tool_use_id is not None:
+                continue
+            if not isinstance(row.uuid, str):
+                raise ProtocolDefect("Claude returned a message without an id")
+            turn = self.item_turn.get(row.uuid) or row.uuid
+            for i, kind, text in _visible(row):
+                blocks.append(
+                    review_block(
+                        "claude",
+                        self.thread_id,
+                        turn,
+                        f"{row.uuid}/{i}",
+                        kind,
+                        self.cutoffs.get(turn),
+                        text,
+                    )
+                )
+        return {
+            "blocks": blocks,
+            "next_cursor": str(offset + 16) if len(rows) > 16 else "",
+            "clipped_before": bool(offset),
+        }
+
+    async def steer(self, text: str, action: str) -> str | None:
         root = self.root
         if root is None or root.pending_steer is not None or root.settled is not None:
-            return False
-        prompt = str(uuid4())
-        root.pending_steer = prompt
-        await self._send(prompt, text)
-        return True
+            return None
+        root.pending_steer = action
+        receipt: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        root.steer_receipt = receipt
+        await self._send(action, text)
+        async with asyncio.timeout(15):
+            return await asyncio.shield(receipt)
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, expected: str | None = None) -> None:
+        if expected and self.root_id != expected:
+            raise ValueError("turn ended")
         if self.root is not None or self.busy():
             try:
                 await self.client.interrupt()
@@ -145,12 +244,12 @@ class ClaudeWorker:
     def busy(self) -> bool:
         return bool(self.unowned) or self.synthetic
 
-    async def run(self, text: str) -> Outcome:
+    async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome:
         if self.busy():
             return Outcome("failed", "busy")
         try:
             async with asyncio.timeout(None) as deadline:
-                root = _Root(asyncio.get_running_loop().create_future(), deadline)
+                root = _Root(asyncio.get_running_loop().create_future(), deadline, admitted)
                 self.root = root
                 await self._send(root.id, text)
                 return await root.result
@@ -215,9 +314,30 @@ class ClaudeWorker:
         if not isinstance(echo, list):
             echo = [message.get("user_message_uuid")]
         echoes = {identity for identity in echo if isinstance(identity, str)}
-        if root.pending_steer is not None and (
-            root.pending_steer in echoes or (command == root.pending_steer and state == "started")
+        native_id = message.get("uuid")
+        if (
+            (root.id in echoes or root.steers.intersection(echoes))
+            and kind in ("assistant", "user", "result")
+            and message.get("parent_tool_use_id") is None
         ):
+            if message.get("session_id") != self.thread_id:
+                raise ProtocolDefect("Claude changed sessions during an input")
+            root.admitted(root.id)
+            self.item_turn[root.id] = root.id
+            if isinstance(native_id, str):
+                self.item_turn[native_id] = root.id
+                if kind == "assistant":
+                    root.last_assistant = native_id
+        if (
+            kind in ("assistant", "result")
+            and root.pending_steer is not None
+            and root.pending_steer in echoes
+            and root.id in echoes
+            and message.get("session_id") == self.thread_id
+        ):
+            if root.steer_receipt is not None and not root.steer_receipt.done():
+                root.steer_receipt.set_result(root.id)
+            self.item_turn[root.pending_steer] = root.id
             root.steers.add(root.pending_steer)
             root.pending_steer = None
             root.settled = None
@@ -229,6 +349,8 @@ class ClaudeWorker:
             and state in ("cancelled", "discarded", "refused")
         ):
             root.pending_steer = None
+            if root.steer_receipt is not None and not root.steer_receipt.done():
+                root.steer_receipt.set_result(None)
             self.terminal.show("steer discarded · claude did not start it")
             return root.settled
         if root.id not in echoes and not root.steers.intersection(echoes):
@@ -250,6 +372,8 @@ class ClaudeWorker:
         answer = message.get("result")
         outcome = Outcome("answered", answer=answer if isinstance(answer, str) else "")
         if root.pending_steer is None:
+            if root.last_assistant is not None:
+                self.cutoffs[root.id] = root.last_assistant
             return outcome
         root.settled = outcome
         root.deadline.reschedule(asyncio.get_running_loop().time() + 30)
@@ -291,3 +415,23 @@ async def _ask(
         )
         answers[prompt] = answer
     return {**parameters, "answers": answers}
+
+
+def _visible(row: Any):
+    content = row.message.get("content")
+    parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    for i, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            text = part.get("text")
+            kind = row.type
+        elif kind == "tool_result":
+            text = text_parts(part.get("content"))
+        elif kind == "tool_use":
+            text = part.get("name")
+        else:
+            continue
+        if isinstance(text, str) and text:
+            yield i, kind, text

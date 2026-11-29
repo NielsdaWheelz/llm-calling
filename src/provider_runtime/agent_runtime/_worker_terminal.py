@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.patch_stdout import patch_stdout
 
@@ -27,6 +29,8 @@ class _Prompt:
 class WorkerTerminal:
     def __init__(self, submit: Callable[[str], None], interrupt: Callable[[], None]) -> None:
         self._prompts: list[_Prompt] = []
+        self._parked: Document | None = None
+        self.revision = 1
         keys = KeyBindings()
 
         @keys.add("c-c", eager=True)
@@ -55,9 +59,24 @@ class WorkerTerminal:
 
         self._input: PromptSession[str] = PromptSession(self._label, key_bindings=keys)
 
+        self._input.default_buffer.on_text_changed += self._edited
+        self._input.default_buffer.on_cursor_position_changed += self._edited
+
+    def _edited(self, buffer: Buffer) -> None:
+        self.revision += 1
+
+    def insert(self, revision: int, text: str) -> bool:
+        if self._prompts or self.revision != revision:
+            return False
+        self._input.default_buffer.insert_text(text)
+        self._input.app.invalidate()
+        return True
+
     @property
     def draft(self) -> bool:
-        return bool(self._input.default_buffer.text)
+        return bool(
+            self._parked.text if self._parked is not None else self._input.default_buffer.text
+        )
 
     @property
     def interaction(self) -> Interaction | None:
@@ -95,7 +114,7 @@ class WorkerTerminal:
         )
         self._prompts.append(prompt)
         if len(self._prompts) == 1:
-            # A draft written before the prompt appeared cannot become an approval.
+            self._parked = self._input.default_buffer.document
             self._input.default_buffer.reset()
             self._show_prompt()
         try:
@@ -105,6 +124,9 @@ class WorkerTerminal:
             self._prompts.remove(prompt)
             if active:
                 self._input.default_buffer.reset()
+                if not self._prompts and self._parked is not None:
+                    self._input.default_buffer.document = self._parked
+                    self._parked = None
                 self._show_prompt()
 
     async def approve(self, message: str) -> bool:

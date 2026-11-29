@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
+from ._review_items import block, fork_parts, text_parts, verify_window
 from ._worker_terminal import WorkerTerminal
 from .codex_app_server import (
     CodexAppServerClient,
@@ -41,7 +42,9 @@ class CodexWorker:
         self.terminal = terminal
         self.effort = effort
         self.starting: asyncio.Future[CodexTurn | None] | None = None
+        self.root_id: str | None = None
         self.unowned: str | None = None
+        self.steer_item: tuple[str, str, str, asyncio.Event] | None = None
 
     @classmethod
     @asynccontextmanager
@@ -80,16 +83,70 @@ class CodexWorker:
             }
             if reply := os.getenv("SKID_REPLY_TO"):
                 config["shell_environment_policy.set.SKID_REPLY_TO"] = reply
-            thread = await client.thread_start(
-                cwd=str(cwd),
-                model=model,
-                approvalPolicy=approval,
-                sandbox=sandbox,
-                config=config,
+            settings: dict[str, object] = dict(
+                cwd=str(cwd), model=model, approvalPolicy=approval, sandbox=sandbox, config=config
             )
+            if source := os.getenv("SKID_REVIEW_THREAD"):
+                cutoff = os.environ["SKID_REVIEW_CUTOFF"]
+                for part in fork_parts("codex", source, cutoff):
+                    ref = part["source"]
+                    result = await client.request(
+                        "thread/items/read",
+                        {"threadId": source, "turnId": ref["turn"], "itemIds": [ref["item"]]},
+                    )
+                    if (
+                        not isinstance(result, dict)
+                        or len(result["data"]) != 1
+                        or result["data"][0]["turnId"] != ref["turn"]
+                        or result["data"][0]["item"]["id"] != ref["item"]
+                        or result["data"][0]["item"]["type"] != ref["itemKind"]
+                        or ref["turn"] != ref["cutoff"]
+                    ):
+                        raise ProtocolDefect("The bound Codex item is unavailable")
+                    verify_window(part, _visible(result["data"][0]["item"]))
+                thread = await client.thread_fork(
+                    source, lastTurnId=os.environ["SKID_REVIEW_CUTOFF"], **settings
+                )
+                if thread.id == source:
+                    raise ProtocolDefect("Codex returned the source thread from a fork")
+            else:
+                thread = await client.thread_start(**settings)
             yield cls(client, thread, terminal, effort)
 
-    async def run(self, text: str) -> Outcome:
+    @property
+    def thread_id(self) -> str:
+        return self.thread.id
+
+    async def page(self, cursor: str) -> dict[str, Any]:
+        native = await self.client.request(
+            "thread/turns/list",
+            {
+                "threadId": self.thread.id,
+                "itemsView": "full",
+                "sortDirection": "desc",
+                "limit": 4,
+                **({"cursor": cursor} if cursor else {}),
+            },
+        )
+        if not isinstance(native, dict) or not isinstance(native.get("data"), list):
+            raise ProtocolDefect("Codex returned an invalid conversation page")
+        blocks = []
+        for turn in reversed(native["data"]):
+            cutoff = turn["id"] if turn["status"] == "completed" else None
+            for item in turn["items"]:
+                kind = item["type"]
+                text = _visible(item)
+                if text:
+                    blocks.append(
+                        block("codex", self.thread.id, turn["id"], item["id"], kind, cutoff, text)
+                    )
+        return {
+            "blocks": blocks,
+            "next_cursor": native.get("nextCursor") or "",
+            "clipped_before": bool(native.get("nextCursor")),
+        }
+
+    async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome:
         starting: asyncio.Future[CodexTurn | None] = asyncio.get_running_loop().create_future()
         self.starting = starting
         try:
@@ -118,19 +175,22 @@ class CodexWorker:
                 if error.code == -32602:
                     return Outcome("failed", "provider_refused")
                 raise ProtocolDefect("Codex did not establish the submitted turn") from None
+            self.root_id = turn.id
+            admitted(turn.id)
             starting.set_result(turn)
             return await self._receive(turn)
         finally:
             if not starting.done():
                 starting.set_result(None)
             self.starting = None
+            self.root_id = None
 
     @property
     def connected(self) -> bool:
         return self.client.usable
 
     def busy(self) -> bool:
-        if self.connected:
+        if self.connected and self.root_id is None:
             for pending in self.client.take_pending_messages():
                 if isinstance(pending, CodexNotification):
                     self._observe_unowned(pending)
@@ -147,31 +207,50 @@ class CodexWorker:
         elif self.unowned == native["id"]:
             self.unowned = None
 
-    async def steer(self, text: str) -> bool:
+    async def steer(self, text: str, action: str) -> str | None:
         turn = await asyncio.shield(self.starting) if self.starting is not None else None
         if turn is None:
-            return False
+            return None
+        recorded = asyncio.Event()
+        self.steer_item = (turn.id, action, text, recorded)
         try:
-            result = await self.client.request(
-                "turn/steer",
-                {
-                    "threadId": self.thread.id,
-                    "expectedTurnId": turn.id,
-                    "input": [{"type": "text", "text": text}],
-                },
-            )
-        except CodexAppServerResponseError:
-            return False
-        return isinstance(result, dict) and result.get("turnId") == turn.id
+            try:
+                result = await self.client.request(
+                    "turn/steer",
+                    {
+                        "threadId": self.thread.id,
+                        "expectedTurnId": turn.id,
+                        "clientUserMessageId": action,
+                        "input": [{"type": "text", "text": text}],
+                    },
+                )
+            except CodexAppServerResponseError as error:
+                if error.code == -32602:
+                    return None
+                raise ProtocolDefect("Codex did not confirm steering") from None
+            if not isinstance(result, dict) or result.get("turnId") != turn.id:
+                raise ProtocolDefect("Codex did not identify the steered turn")
+            # The exclusive event reader observes the completed user item on its actual turn.
+            async with asyncio.timeout(10):
+                await recorded.wait()
+            return turn.id
+        finally:
+            self.steer_item = None
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, expected: str | None = None) -> None:
         turn = await asyncio.shield(self.starting) if self.starting is not None else None
         if turn is None and self.unowned is not None:
             turn = CodexTurn(self.client, self.thread.id, self.unowned)
+        if expected and (turn is None or turn.id != expected):
+            raise ValueError("turn ended")
         if turn is not None:
             try:
                 await turn.interrupt()
-            except CodexAppServerResponseError:
+            except CodexAppServerResponseError as error:
+                if expected and error.code == -32602:
+                    raise ValueError("turn ended") from None
+                if expected:
+                    raise ProtocolDefect("Codex did not acknowledge the interrupt") from None
                 return
 
     async def _receive(self, turn: CodexTurn) -> Outcome:
@@ -247,6 +326,18 @@ class CodexWorker:
                         continue
                     item_id = item["id"]
                     kind = item.get("type")
+                    if (
+                        message.method == "item/completed"
+                        and kind == "userMessage"
+                        and self.steer_item
+                    ):
+                        root, action, text, recorded = self.steer_item
+                        if (
+                            turn.id == root
+                            and item.get("clientId") == action
+                            and text_parts(item.get("content")) == text
+                        ):
+                            recorded.set()
                     if message.method == "item/started":
                         if kind == "fileChange":
                             changes[item_id] = item.get("changes")
@@ -355,3 +446,20 @@ def _show_operation(params: dict[str, object], **details: object) -> str:
         and value is not None
     }
     return json.dumps(operation, indent=2, ensure_ascii=False)
+
+
+def _visible(item: dict[str, Any]) -> str:
+    kind = item["type"]
+    if kind == "userMessage":
+        text = text_parts(item["content"])
+    elif kind == "agentMessage":
+        text = item["text"]
+    elif kind == "commandExecution":
+        text = "\n".join(x for x in (item.get("command"), item.get("aggregatedOutput")) if x)
+    elif kind == "fileChange":
+        text = "\n".join(change["diff"] for change in item["changes"])
+    elif kind == "mcpToolCall":
+        text = text_parts((item.get("result") or {}).get("content"))
+    else:
+        return ""
+    return text
