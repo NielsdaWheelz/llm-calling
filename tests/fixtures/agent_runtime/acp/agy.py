@@ -70,6 +70,9 @@ for line in sys.stdin:
         assert params == {"methodId": "oauth-personal"}
         send(id=request_id, result={})
     if method in {"session/new", "session/resume"}:
+        if scenario == "auth-required":
+            send(id=request_id, error={"code": -32000, "message": "Authentication required"})
+            continue
         assert params["cwd"] == str(Path.cwd())
         assert params["_meta"] == {"antigravity": {"systemPrompt": {"append": "app instructions"}}}
         assert params["mcpServers"] == [

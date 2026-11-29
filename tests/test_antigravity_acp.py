@@ -212,3 +212,17 @@ async def test_unannounced_child_cannot_request_authority(pair: tuple[Path, Path
             on_permission=reject_unexpected,
         )
     assert reason == "end_turn"
+
+
+async def test_expired_personal_login_cannot_start_login_or_prompt(
+    pair: tuple[Path, Path, Path],
+) -> None:
+    from provider_runtime.agent_runtime.antigravity_acp import AcpRpcError
+
+    _, _, cwd = pair
+    (cwd / "scenario").write_text("auth-required")
+    with pytest.raises(AcpRpcError) as raised:
+        async with asyncio.timeout(5), session(pair):
+            raise AssertionError("session without cached personal auth opened")
+    assert raised.value.code == -32000
+    assert (cwd / "calls").read_text().splitlines() == ["session/new"]

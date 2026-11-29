@@ -450,7 +450,7 @@ async def open_or_resume(
 ) -> AsyncIterator[AcpSession]:
     """Open a qualified session in a fresh process. Keep its native history on resume.
 
-    The operator owns the launch boundary, enrolled profile and controlled workspace.
+    The operator owns the launch boundary, cached personal login and controlled workspace.
     A launcher preserves stdio and reaps contained descendants when the stream closes.
     An explicit settings path must expose the same read-only policy the CLI consumes.
     """
@@ -473,7 +473,6 @@ async def open_or_resume(
                 capabilities = _object(peer.capabilities.get("sessionCapabilities", {}))
                 if not isinstance(capabilities.get("resume"), dict):
                     raise AcpError("Antigravity CLI did not advertise native session resume")
-            await peer._request("authenticate", {"methodId": "oauth-personal"})
             params: _Wire = {
                 "cwd": str(cwd),
                 "mcpServers": list(mcp_servers),

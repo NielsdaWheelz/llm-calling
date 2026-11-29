@@ -19,8 +19,9 @@ starts one stock process per owner prompt, resumes by native session id, and
 checks the model and thought level choices returned by acp. `probe` runs only
 `initialize` in a temporary workspace and home.
 
-enroll the personal profile with stock agy. install the binary and updates under
-operator control. pin its sha256 and keep its installation read-only for the
+enroll the personal profile with `agy acp --login`. the adapter uses the
+cached login and returns the native error if it expires. install the binary
+and updates under operator control. pin its sha256 and keep its installation read-only for the
 isolated process. the qualified profile uses an app-readable nonsecret policy
 file containing `agentMode: ""`, `enableTerminalSandbox: true`,
 `toolPermission: "request-review"` (or `"strict"`) and `useG1Credits: false`.
