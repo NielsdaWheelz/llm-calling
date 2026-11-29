@@ -11,6 +11,31 @@ checked 2026-11-29 for personal google ai pro and ultra accounts. who drives the
 
 google supports direct `agy -p` scripts and ci. wrapping it as an app's inference backend, forwarding its oauth token to a proxy, or rotating accounts to combine quotas can trigger suspension. [antigravity faq][faq]
 
+## interactive acp adapter
+
+`provider_runtime.agent_runtime.antigravity_acp.open_or_resume` takes an
+operator-qualified `AcpLaunch` and an exact native `AcpSelection`. the provider
+starts one stock process per owner prompt, resumes by native session id, and
+checks the model and thought level choices returned by acp. `probe` runs only
+`initialize` in a temporary workspace and home.
+
+enroll the personal profile with `agy acp --login`. the adapter uses the
+cached login and returns the native error if it expires. install the binary
+and updates under operator control. pin its sha256 and keep its installation read-only for the
+isolated process. the qualified profile uses an app-readable nonsecret policy
+file containing `agentMode: ""`, `enableTerminalSandbox: true`,
+`toolPermission: "request-review"` (or `"strict"`) and `useG1Credits: false`.
+when the app cannot traverse the profile, pass `AcpLaunch.settings` as a
+read-only view of the same policy. the app should have zero access to the
+profile credentials. the existing host isolation must hold the full agent
+process tree and close it when the stdio connection ends. [settings schema](https://antigravity.google/schemas/v1/settings.json)
+
+`session/prompt` writes once and returns the correlated acp `stopReason` after
+all preceding updates have been delivered. `on_prompt_written` signals a local
+stdio write only. lost transport leaves the caller to check its receipts. the
+caller owns the mcp server, per-turn tool grants and the lifetime of the live
+permission request. [prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+
 ## existing gemini api calls
 
 jarvis's `agy_neon` uses a `GeminiAPIEndpoint` with a credential for its paid gateway. nexus's carbon and neon selections also use metered gemini api billing. [jarvis sdk adapter](../src/provider_runtime/agent_runtime/antigravity_sdk.py) · [nexus billing disclosure][nexus]
