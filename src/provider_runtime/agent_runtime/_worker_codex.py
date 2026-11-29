@@ -45,7 +45,7 @@ class CodexWorker:
         self.starting: asyncio.Future[CodexTurn | None] | None = None
         self.root_id: str | None = None
         self.unowned: str | None = None
-        self.steer_item: tuple[str, str, str, asyncio.Event] | None = None
+        self.steer_item: tuple[str, str, str, asyncio.Future[bool]] | None = None
 
     @classmethod
     @asynccontextmanager
@@ -206,6 +206,10 @@ class CodexWorker:
         finally:
             if not starting.done():
                 starting.set_result(None)
+            if self.steer_item:
+                recorded = self.steer_item[3]
+                if not recorded.done():
+                    recorded.set_result(False)
             self.starting = None
             self.root_id = None
 
@@ -233,9 +237,9 @@ class CodexWorker:
 
     async def steer(self, text: str, action: str) -> str | None:
         turn = await asyncio.shield(self.starting) if self.starting is not None else None
-        if turn is None:
+        if turn is None or self.root_id != turn.id:
             return None
-        recorded = asyncio.Event()
+        recorded: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self.steer_item = (turn.id, action, text, recorded)
         try:
             try:
@@ -255,8 +259,8 @@ class CodexWorker:
             if not isinstance(result, dict) or result.get("turnId") != turn.id:
                 raise ProtocolDefect("Codex did not identify the steered turn")
             # The exclusive event reader observes the completed user item on its actual turn.
-            async with asyncio.timeout(10):
-                await recorded.wait()
+            if not await recorded:
+                raise ProtocolDefect("Codex ended the root without recording the steer")
             return turn.id
         finally:
             self.steer_item = None
@@ -361,7 +365,8 @@ class CodexWorker:
                             and item.get("clientId") == action
                             and text_parts(item.get("content")) == text
                         ):
-                            recorded.set()
+                            if not recorded.done():
+                                recorded.set_result(True)
                     if message.method == "item/started":
                         if kind == "fileChange":
                             changes[item_id] = item.get("changes")

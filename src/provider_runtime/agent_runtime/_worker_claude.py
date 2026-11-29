@@ -289,8 +289,12 @@ class ClaudeWorker:
         receipt: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
         root.steer_receipt = receipt
         await self._send(action, text)
-        async with asyncio.timeout(15):
-            return await asyncio.shield(receipt)
+        # A running tool can defer the corroborating echo beyond any HTTP
+        # wait. Keep the original receipt attached to this native root.
+        await asyncio.wait((receipt, root.result), return_when=asyncio.FIRST_COMPLETED)
+        if receipt.done():
+            return receipt.result()
+        raise ProtocolDefect("Claude ended the root without recording the steer")
 
     async def interrupt(self, expected: str | None = None) -> None:
         if expected and self.root_id != expected:
