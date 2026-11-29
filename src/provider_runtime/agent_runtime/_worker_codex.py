@@ -12,7 +12,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
-from ._review_items import block, fork_parts, text_parts, verify_window
+from ._review_items import block, fork_parts, launch_settings, text_parts, verify_window
 from ._worker_terminal import WorkerTerminal
 from .codex_app_server import (
     CodexAppServerClient,
@@ -25,7 +25,7 @@ from .codex_app_server import (
     CodexThread,
     CodexTurn,
 )
-from .errors import ProtocolDefect
+from .errors import ProtocolDefect, SessionMismatch
 from .worker import LAUNCH_ENVIRONMENT, Outcome
 
 
@@ -41,6 +41,7 @@ class CodexWorker:
         self.thread = thread
         self.terminal = terminal
         self.effort = effort
+        self.settings: dict[str, Any] = {}
         self.starting: asyncio.Future[CodexTurn | None] | None = None
         self.root_id: str | None = None
         self.unowned: str | None = None
@@ -88,22 +89,21 @@ class CodexWorker:
             )
             if source := os.getenv("SKID_REVIEW_THREAD"):
                 cutoff = os.environ["SKID_REVIEW_CUTOFF"]
-                for part in fork_parts("codex", source, cutoff):
-                    ref = part["source"]
-                    result = await client.request(
-                        "thread/items/read",
-                        {"threadId": source, "turnId": ref["turn"], "itemIds": [ref["item"]]},
-                    )
-                    if (
-                        not isinstance(result, dict)
-                        or len(result["data"]) != 1
-                        or result["data"][0]["turnId"] != ref["turn"]
-                        or result["data"][0]["item"]["id"] != ref["item"]
-                        or result["data"][0]["item"]["type"] != ref["itemKind"]
-                        or ref["turn"] != ref["cutoff"]
-                    ):
-                        raise ProtocolDefect("The bound Codex item is unavailable")
-                    verify_window(part, _visible(result["data"][0]["item"]))
+                parts = fork_parts("codex", source, cutoff)
+                pending = iter(parts)
+                part = next(pending)
+                cursor = ""
+                while part is not None:
+                    page = await _page(client, source, cursor)
+                    for shown in page["blocks"]:
+                        if shown["source"] == part["source"]:
+                            verify_window(part, shown["visibleText"])
+                            part = next(pending, None)
+                            if part is None:
+                                break
+                    cursor = page["next_cursor"]
+                    if not cursor and part is not None:
+                        raise SessionMismatch("The ordered Codex selection changed")
                 thread = await client.thread_fork(
                     source, lastTurnId=os.environ["SKID_REVIEW_CUTOFF"], **settings
                 )
@@ -111,40 +111,55 @@ class CodexWorker:
                     raise ProtocolDefect("Codex returned the source thread from a fork")
             else:
                 thread = await client.thread_start(**settings)
-            yield cls(client, thread, terminal, effort)
+            worker = cls(client, thread, terminal, effort)
+            reported = thread.settings
+            config_read = await client.request(
+                "config/read", {"cwd": str(cwd), "includeLayers": False}
+            )
+            if not isinstance(config_read, dict):
+                raise ProtocolDefect("Codex did not return its effective config")
+            tools = {}
+            cursor = None
+            while True:
+                inventories = await client.request(
+                    "mcpServerStatus/list", {"threadId": thread.id, "limit": 16, "cursor": cursor}
+                )
+                if not isinstance(inventories, dict):
+                    raise ProtocolDefect("Codex did not return its tool inventory")
+                for server in inventories["data"]:
+                    tools[server["name"]] = server["tools"]
+                cursor = inventories.get("nextCursor")
+                if not cursor:
+                    break
+            config_tools = {
+                k: config_read["config"].get(k)
+                for k in ("mcp_servers", "features", "plugins", "tools", "apps", "permissions")
+            }
+            restrictions = {
+                k: reported.get(k)
+                for k in (
+                    "modelProvider",
+                    "approvalPolicy",
+                    "approvalsReviewer",
+                    "sandbox",
+                    "activePermissionProfile",
+                    "disabledPluginIds",
+                )
+            }
+            worker.settings = launch_settings(
+                cwd,
+                cast(str, reported["model"]),
+                effort or cast(str | None, reported.get("reasoningEffort")),
+                [restrictions, config_tools, tools],
+            )
+            yield worker
 
     @property
     def thread_id(self) -> str:
         return self.thread.id
 
     async def page(self, cursor: str) -> dict[str, Any]:
-        native = await self.client.request(
-            "thread/turns/list",
-            {
-                "threadId": self.thread.id,
-                "itemsView": "full",
-                "sortDirection": "desc",
-                "limit": 4,
-                **({"cursor": cursor} if cursor else {}),
-            },
-        )
-        if not isinstance(native, dict) or not isinstance(native.get("data"), list):
-            raise ProtocolDefect("Codex returned an invalid conversation page")
-        blocks = []
-        for turn in reversed(native["data"]):
-            cutoff = turn["id"] if turn["status"] == "completed" else None
-            for item in turn["items"]:
-                kind = item["type"]
-                text = _visible(item)
-                if text:
-                    blocks.append(
-                        block("codex", self.thread.id, turn["id"], item["id"], kind, cutoff, text)
-                    )
-        return {
-            "blocks": blocks,
-            "next_cursor": native.get("nextCursor") or "",
-            "clipped_before": bool(native.get("nextCursor")),
-        }
+        return await _page(self.client, self.thread.id, cursor)
 
     async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome:
         starting: asyncio.Future[CodexTurn | None] = asyncio.get_running_loop().create_future()
@@ -463,3 +478,31 @@ def _visible(item: dict[str, Any]) -> str:
     else:
         return ""
     return text
+
+
+async def _page(client: CodexAppServerClient, thread: str, cursor: str) -> dict[str, Any]:
+    native = await client.request(
+        "thread/turns/list",
+        {
+            "threadId": thread,
+            "itemsView": "full",
+            "sortDirection": "asc",
+            "limit": 4,
+            **({"cursor": cursor} if cursor else {}),
+        },
+    )
+    if not isinstance(native, dict) or not isinstance(native.get("data"), list):
+        raise ProtocolDefect("Codex returned an invalid conversation page")
+    blocks = []
+    for turn in native["data"]:
+        cutoff = turn["id"] if turn["status"] == "completed" else None
+        for item in turn["items"]:
+            kind = item["type"]
+            text = _visible(item)
+            if text:
+                blocks.append(block("codex", thread, turn["id"], item["id"], kind, cutoff, text))
+    return {
+        "blocks": blocks,
+        "next_cursor": native.get("nextCursor") or "",
+        "clipped_before": bool(cursor),
+    }

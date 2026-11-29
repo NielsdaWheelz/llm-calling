@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -13,6 +12,8 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.patch_stdout import patch_stdout
+
+from ._review_items import visible_text
 
 type Interaction = Literal["approval", "question"]
 
@@ -88,13 +89,7 @@ class WorkerTerminal:
         return "approve> " if self._prompts[0].kind == "approval" else "answer> "
 
     def show(self, message: str) -> None:
-        print(
-            "".join(
-                char if char in "\n\t" or unicodedata.category(char) != "Cc" else repr(char)[1:-1]
-                for char in message
-            ),
-            flush=True,
-        )
+        print(visible_text(message), flush=True)
 
     def _show_prompt(self) -> None:
         if self._prompts:

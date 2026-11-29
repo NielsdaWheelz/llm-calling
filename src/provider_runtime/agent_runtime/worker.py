@@ -19,7 +19,8 @@ from uuid import UUID, uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
 from ._worker_review import ReviewInputs, replace_file
-from .errors import AgentRuntimeDefect, AgentRuntimeError
+from .codex_app_server import CodexAppServerResponseError
+from .errors import AgentRuntimeDefect, AgentRuntimeError, SessionMismatch
 
 _BRIEF_BYTES = 32 * 1024
 _WIRE_BYTES = 6 * _BRIEF_BYTES + 1024  # The private JSON hop can escape every input byte.
@@ -32,6 +33,7 @@ LAUNCH_ENVIRONMENT = (
     "SKID_REVIEW_THREAD",
     "SKID_REVIEW_CUTOFF",
     "SKID_REVIEW_EVIDENCE",
+    "SKID_REVIEW_SETTINGS",
 )
 
 
@@ -68,6 +70,8 @@ class Provider(Protocol):
     def thread_id(self) -> str: ...
     @property
     def root_id(self) -> str | None: ...
+    @property
+    def settings(self) -> dict[str, Any]: ...
     async def page(self, cursor: str) -> dict[str, Any]: ...
     async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome: ...
     async def steer(self, text: str, action: str) -> str | None: ...
@@ -227,6 +231,7 @@ class Worker:
 
     async def _review_input(self, request: dict[str, Any]) -> dict[str, Any]:
         action, mode = request["action_id"], request["mode"]
+        self._drain_queue()
         entry, fresh = self.inputs.reserve(request)
         if not fresh:
             return self.inputs.receipt(entry)
@@ -294,7 +299,7 @@ class Worker:
             if steer := self.controls.get("steer"):
                 await asyncio.shield(steer)
             for review_action in self.review_actions:
-                _seal(self.results / f"{review_action}.result", outcome)
+                _seal(self.results / f"review-{review_action}.result", outcome)
             if job is not None:
                 _seal(self.results / f"{job}.result", outcome)
             if outcome.answer:
@@ -356,13 +361,15 @@ class Worker:
                     if interaction:
                         response["interaction"] = interaction
                     if op == "review-controls":
-                        modes = (
-                            []
-                            if state == "unavailable"
-                            else ["queue"]
-                            if interaction
-                            else ["insert", "direct", "queue"]
-                        )
+                        modes = []
+                        if state != "unavailable":
+                            modes.append("queue")
+                            if not interaction:
+                                modes.append("insert")
+                                if not self.controls and (
+                                    self.turn is not None or not self.provider.busy()
+                                ):
+                                    modes.append("direct")
                         response.update(
                             thread=self.provider.thread_id,
                             current_root=self.provider.root_id or "",
@@ -427,10 +434,25 @@ class Worker:
                             self._drain_queue()
                     else:
                         response = {"state": "refused", "reason": "turn_ended"}
-                case {"op": "review_page"} if not request.keys() - {"op", "cursor"}:
-                    response = await self.provider.page(request.get("cursor", ""))
-                    if len(json.dumps(response, ensure_ascii=False).encode()) > 1024 * 1024:
-                        response = {"state": "oversize"}
+                case {"op": "review_page"} if not request.keys() - {"op", "cursor", "thread"}:
+                    thread = self.provider.thread_id
+                    if request.get("thread", thread) != thread:
+                        response = {"state": "changed"}
+                    else:
+                        try:
+                            response = await self.provider.page(request.get("cursor", ""))
+                            response["thread"] = thread
+                            response.update(self.provider.settings)
+                            if len(json.dumps(response, ensure_ascii=False).encode()) > 1024 * 1024:
+                                response = {"state": "oversize"}
+                        except (
+                            AgentRuntimeError,
+                            AgentRuntimeDefect,
+                            CodexAppServerResponseError,
+                            ValueError,
+                            OSError,
+                        ):
+                            response = {"state": "unavailable"}
                 case {"op": "submit", "job_id": str(job), "brief": str(brief)} if (
                     request.keys() == {"op", "job_id", "brief"}
                     and _valid_uuid(job)
@@ -524,7 +546,12 @@ async def _run(options: argparse.Namespace) -> None:
         len(
             {
                 bool(os.getenv(key))
-                for key in ("SKID_REVIEW_THREAD", "SKID_REVIEW_CUTOFF", "SKID_REVIEW_EVIDENCE")
+                for key in (
+                    "SKID_REVIEW_THREAD",
+                    "SKID_REVIEW_CUTOFF",
+                    "SKID_REVIEW_EVIDENCE",
+                    "SKID_REVIEW_SETTINGS",
+                )
             }
         )
         != 1
@@ -584,6 +611,11 @@ def main() -> None:
         parser.error("--sandbox and --approval-policy apply to codex")
     try:
         asyncio.run(_run(options))
+    except SessionMismatch:
+        # Only a proven historical refusal before readiness earns this marker.
+        replace_file(options.results / f"launch-{options.socket.name}.failed", b"refused\n")
+        print("worker unavailable · historical source changed", file=sys.stderr)
+        raise SystemExit(1) from None
     except (EOFError, KeyboardInterrupt):
         return
     except (AgentRuntimeError, AgentRuntimeDefect, ImportError, OSError, ExceptionGroup) as error:

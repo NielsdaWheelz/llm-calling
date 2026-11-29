@@ -17,10 +17,10 @@ from uuid import uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
 from ._review_items import block as review_block
-from ._review_items import fork_parts, text_parts, verify_window
+from ._review_items import fork_parts, launch_settings, text_parts, verify_window, visible_text
 from ._worker_terminal import WorkerTerminal
 from .claude_sdk import ClaudeSdkAdapter
-from .errors import ProtocolDefect, SdkUnavailable
+from .errors import ProtocolDefect, SdkUnavailable, SessionMismatch
 from .worker import LAUNCH_ENVIRONMENT, Outcome
 
 
@@ -44,6 +44,7 @@ class ClaudeWorker:
     ) -> None:
         self.thread_id = thread
         self.cwd = cwd
+        self.settings: dict[str, Any] = {}
         self.item_turn: dict[str, str] = {}
         self.cutoffs: dict[str, str] = {}
         self.sdk = sdk
@@ -98,7 +99,7 @@ class ClaudeWorker:
                     sdk.get_session_messages, source, directory=str(cwd), offset=offset, limit=32
                 )
                 if not rows:
-                    raise ProtocolDefect("The bound Claude cutoff is unavailable")
+                    raise SessionMismatch("The bound Claude cutoff is unavailable")
                 for row in rows:
                     if row.session_id != source:
                         raise ProtocolDefect("Claude returned a message from a different session")
@@ -108,15 +109,15 @@ class ClaudeWorker:
                             and parts[selected]["source"]["item"] == f"{row.uuid}/{i}"
                         ):
                             if kind != parts[selected]["source"]["itemKind"]:
-                                raise ProtocolDefect("The bound Claude item changed")
-                            verify_window(parts[selected], text)
+                                raise SessionMismatch("The bound Claude item changed")
+                            verify_window(parts[selected], visible_text(text))
                             selected += 1
                     if row.uuid == cutoff:
                         reached = True
                         break
                 offset += len(rows)
             if selected != len(parts):
-                raise ProtocolDefect("The bound Claude items are unavailable")
+                raise SessionMismatch("The bound Claude items are unavailable")
             fork = await asyncio.to_thread(
                 sdk.fork_session,
                 source,
@@ -158,6 +159,31 @@ class ClaudeWorker:
             raise SdkUnavailable("Claude worker could not start its native session") from None
         try:
             worker = cls(sdk, client, terminal, thread, cwd)
+            # The SDK exposes initialization and tool inventory. Its private control is
+            # the native source for applied model, effort and resolved permission rules.
+            init = await client.get_server_info()
+            effective = await client._query._send_control_request({"subtype": "get_settings"})
+            details = effective["effective"]
+            applied = effective["applied"]
+            status = await client.get_mcp_status()
+            mcp = {server["name"]: server.get("config") for server in status["mcpServers"]}
+            restrictions = {
+                key: details.get(key)
+                for key in (
+                    "permissions",
+                    "sandbox",
+                    "enabledPlugins",
+                    "hooks",
+                    "allowedMcpServers",
+                    "deniedMcpServers",
+                )
+            }
+            worker.settings = launch_settings(
+                cwd,
+                applied["model"],
+                applied.get("effort"),
+                [init["current_permission_mode"], init["sandbox_enabled"], restrictions, mcp],
+            )
             async with asyncio.TaskGroup() as group:
                 receiver = group.create_task(worker._receive())
                 try:
