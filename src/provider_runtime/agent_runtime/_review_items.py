@@ -7,6 +7,7 @@ import json
 import os
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -91,3 +92,90 @@ def launch_settings(
         json.dumps([settings, authority], sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return {**settings, "settings_digest": digest}
+
+
+async def bounded_page(
+    read: Callable[[str], Awaitable[dict[str, Any]]], cursor: str
+) -> dict[str, Any]:
+    from wcwidth import grapheme_boundary_before, iter_graphemes
+
+    # The private hop can carry many visible items, or a window into one native
+    # item. A mid-item continuation checks its original bytes before resuming.
+    native, index, offset, prior = json.loads(cursor) if cursor else ("", 0, 0, "")
+    blocks = []
+    size = 0
+    omitted = False
+    following = ""
+    for _ in range(16):
+        page = await read(native)
+        items = page["blocks"]
+        if (prior and index >= len(items)) or index < 0:
+            raise SessionMismatch("The continued provider item disappeared")
+        while index < len(items):
+            item = items[index]
+            raw = item["visibleText"].encode()
+            digest = hashlib.sha256(item["id"].encode() + b"\0" + raw).hexdigest()
+            if prior and digest != prior:
+                raise SessionMismatch("The continued provider item changed")
+            prior = ""
+            text = item["visibleText"]
+            remaining = raw[offset:].decode()
+            window = {**item, "startByte": offset, "visibleText": remaining}
+            wire_size = len(json.dumps(window, ensure_ascii=False).encode()) + 2
+            # Reserve the cursor and the worker-reported launch settings.
+            budget = 1024 * 1024 - 8192 - size
+            if wire_size > budget and blocks:
+                following = json.dumps([native, index, offset, digest], separators=(",", ":"))
+                break
+            end = len(raw)
+            if wire_size > budget:
+                # The prefix cost on the wire is monotone even with JSON escapes.
+                overhead = wire_size - len(json.dumps(remaining, ensure_ascii=False).encode())
+                lo, hi = 0, min(len(remaining), budget)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if (
+                        overhead + len(json.dumps(remaining[:mid], ensure_ascii=False).encode())
+                        <= budget
+                    ):
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                start = len(text) - len(remaining)
+                boundary = grapheme_boundary_before(text, start + lo + 1)
+                if boundary <= start:
+                    # This indivisible display cell cannot fit a wire page. Keep
+                    # its absence explicit and expose all later original bytes.
+                    omitted = True
+                    offset += len(next(iter_graphemes(remaining)).encode())
+                    if offset == len(raw):
+                        index += 1
+                        offset = 0
+                    continue
+                window["visibleText"] = text[start:boundary]
+                end = offset + len(window["visibleText"].encode())
+                wire_size = len(json.dumps(window, ensure_ascii=False).encode()) + 2
+            blocks.append(window)
+            size += wire_size
+            if end < len(raw):
+                following = json.dumps([native, index, end, digest], separators=(",", ":"))
+                break
+            index += 1
+            offset = 0
+        if following:
+            break
+        native = page["next_cursor"]
+        if not native:
+            break
+        index = 0
+        if len(blocks) >= 8:
+            following = json.dumps([native, 0, 0, ""], separators=(",", ":"))
+            break
+    else:
+        following = json.dumps([native, 0, 0, ""], separators=(",", ":"))
+    return {
+        "blocks": blocks,
+        "next_cursor": following,
+        "clipped_before": bool(cursor) or omitted,
+        "omitted_before": omitted,
+    }

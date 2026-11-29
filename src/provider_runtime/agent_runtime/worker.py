@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
+from ._review_items import bounded_page
 from ._worker_review import ReviewInputs, replace_file
 from .codex_app_server import CodexAppServerResponseError
 from .errors import AgentRuntimeDefect, AgentRuntimeError, SessionMismatch
@@ -95,6 +96,7 @@ class Worker:
         self.review_changed: dict[str, asyncio.Event] = {}
         self.fenced: set[str] = set()
         self.finished = asyncio.Event()
+        self.root_done = asyncio.Event()
         self.closed = asyncio.Event()
 
     async def serve(self, path: Path, provider: Provider) -> None:
@@ -219,8 +221,16 @@ class Worker:
             root = await self.provider.steer(text, action)
             if root:
                 self._record(action, "steered", root=root)
-            elif deadline and not self.provider.root_id and self.turn is not None:
-                self.rollover = (action, text, deadline)
+            elif deadline and self.turn is not None:
+                # A refusal can precede the native completion notification. The
+                # owning turn publishes release before waiting on this control.
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await self.root_done.wait()
+                except TimeoutError:
+                    self._record(action, "refused", reason="turn_ended")
+                else:
+                    self.rollover = (action, text, deadline)
             else:
                 self._record(action, "refused", reason="turn_ended")
         except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
@@ -275,6 +285,7 @@ class Worker:
 
     async def _turn(self, text: str, action: str | None = None) -> None:
         job = self.job
+        self.root_done = asyncio.Event()
         try:
             self.terminal.show("working…")
             try:
@@ -291,6 +302,7 @@ class Worker:
             except (AgentRuntimeError, AgentRuntimeDefect, OSError):
                 outcome = Outcome("unknown", "provider_lost")
                 self.closed.set()
+            self.root_done.set()
             if action and self.inputs.entries[action]["state"] == "claimed":
                 if outcome.reason in ("busy", "provider_refused", "unavailable"):
                     self._record(action, "refused", reason=outcome.reason)
@@ -312,6 +324,7 @@ class Worker:
             self.terminal.show("worker stopped · result unavailable")
             self.closed.set()
         finally:
+            self.root_done.set()
             self.turn = None
             self.job = None
             self.review_actions.clear()
@@ -442,11 +455,15 @@ class Worker:
                         response = {"state": "changed"}
                     else:
                         try:
-                            response = await self.provider.page(request.get("cursor", ""))
+                            response = await bounded_page(
+                                self.provider.page, request.get("cursor", "")
+                            )
                             response["thread"] = thread
                             response.update(self.provider.settings)
                             if len(json.dumps(response, ensure_ascii=False).encode()) > 1024 * 1024:
                                 response = {"state": "oversize"}
+                        except SessionMismatch:
+                            response = {"state": "changed"}
                         except (
                             AgentRuntimeError,
                             AgentRuntimeDefect,
