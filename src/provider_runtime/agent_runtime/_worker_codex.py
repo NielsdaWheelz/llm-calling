@@ -122,7 +122,13 @@ class CodexWorker:
             cursor = None
             while True:
                 inventories = await client.request(
-                    "mcpServerStatus/list", {"threadId": thread.id, "limit": 16, "cursor": cursor}
+                    "mcpServerStatus/list",
+                    {
+                        "threadId": thread.id,
+                        "limit": 1,
+                        "cursor": cursor,
+                        "detail": "toolsAndAuthOnly",
+                    },
                 )
                 if not isinstance(inventories, dict):
                     raise ProtocolDefect("Codex did not return its tool inventory")
@@ -484,28 +490,52 @@ def _visible(item: dict[str, Any]) -> str:
 
 
 async def _page(client: CodexAppServerClient, thread: str, cursor: str) -> dict[str, Any]:
-    native = await client.request(
-        "thread/turns/list",
+    turn_cursor, turn, cutoff, next_turn, item_cursor = (
+        json.loads(cursor) if cursor else ("", "", "", "", "")
+    )
+    if not turn:
+        page = await client.request(
+            "thread/turns/list",
+            {
+                "threadId": thread,
+                "itemsView": "notLoaded",
+                "sortDirection": "asc",
+                "limit": 1,
+                "cursor": turn_cursor or None,
+            },
+        )
+        if not isinstance(page, dict):
+            raise ProtocolDefect("Codex returned an invalid turn page")
+        if not page["data"]:
+            return {"blocks": [], "next_cursor": ""}
+        current = page["data"][0]
+        turn = current["id"]
+        cutoff = turn if current["status"] == "completed" else ""
+        next_turn = page.get("nextCursor") or ""
+    items = await client.request(
+        "thread/items/list",
         {
             "threadId": thread,
-            "itemsView": "full",
+            "turnId": turn,
             "sortDirection": "asc",
-            "limit": 4,
-            **({"cursor": cursor} if cursor else {}),
+            "limit": 1,
+            "cursor": item_cursor or None,
         },
     )
-    if not isinstance(native, dict) or not isinstance(native.get("data"), list):
-        raise ProtocolDefect("Codex returned an invalid conversation page")
-    blocks = []
-    for turn in native["data"]:
-        cutoff = turn["id"] if turn["status"] == "completed" else None
-        for item in turn["items"]:
-            kind = item["type"]
-            text = _visible(item)
-            if text:
-                blocks.append(block("codex", thread, turn["id"], item["id"], kind, cutoff, text))
-    return {
-        "blocks": blocks,
-        "next_cursor": native.get("nextCursor") or "",
-        "clipped_before": bool(cursor),
-    }
+    if not isinstance(items, dict):
+        raise ProtocolDefect("Codex returned an invalid item page")
+    rows = []
+    for entry in items["data"]:
+        item = entry["item"]
+        if entry["turnId"] != turn:
+            raise ProtocolDefect("Codex returned an item from a different turn")
+        text = _visible(item)
+        if text:
+            rows.append(block("codex", thread, turn, item["id"], item["type"], cutoff, text))
+    if after := items.get("nextCursor"):
+        following = json.dumps(["", turn, cutoff, next_turn, after], separators=(",", ":"))
+    elif next_turn:
+        following = json.dumps([next_turn, "", "", "", ""], separators=(",", ":"))
+    else:
+        following = ""
+    return {"blocks": rows, "next_cursor": following}
