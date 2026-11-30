@@ -28,6 +28,7 @@ from provider_runtime.types import (
     thaw_json_value,
 )
 
+from ._claude_history import ClaudeHistory
 from ._claude_launcher import OwnedProcessGroup, ensure_claude_launcher
 from ._limits import (
     _MAX_DIAGNOSTICS,
@@ -1426,6 +1427,14 @@ class ClaudeSdkAdapter:
             return self._sessions[session]
         except KeyError as error:
             raise InvalidAgentRequest("session is not owned by this Claude adapter") from error
+
+    @staticmethod
+    def session_history(thread: str, cwd: Path) -> ClaudeHistory:
+        sessions = importlib.import_module("claude_agent_sdk._internal.sessions")
+        files = importlib.import_module("claude_agent_sdk._internal.session_mutations")
+        return ClaudeHistory(
+            thread, cwd, files._find_session_file, sessions._build_conversation_chain
+        )
 
     @classmethod
     def _load_sdk(cls) -> ModuleType:

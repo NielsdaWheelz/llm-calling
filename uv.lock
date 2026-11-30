@@ -1465,6 +1465,7 @@ llm-tools = [
 worker = [
     { name = "claude-agent-sdk" },
     { name = "prompt-toolkit" },
+    { name = "wcwidth" },
 ]
 
 [package.dev-dependencies]
@@ -1492,6 +1493,7 @@ requires-dist = [
     { name = "opentelemetry-api", specifier = ">=1.36,<2" },
     { name = "prompt-toolkit", marker = "extra == 'worker'", specifier = "==3.0.53" },
     { name = "pydantic", specifier = ">=2.11,<3" },
+    { name = "wcwidth", marker = "extra == 'worker'", specifier = ">=0.9.4,<1" },
     { name = "websockets", specifier = ">=16,<17" },
 ]
 provides-extras = ["worker", "claude-sdk", "llm-tools"]

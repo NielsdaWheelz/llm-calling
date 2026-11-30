@@ -638,6 +638,19 @@ class CodexAppServerClient:
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             raise ProtocolDefect("Codex app-server emitted malformed JSON") from None
         limit = _MAX_MESSAGE_BYTES
+        item_limit = _MAX_MESSAGE_ITEMS
+        if (
+            isinstance(message, dict)
+            and set(message) == {"id", "result"}
+            and type(message["id"]) is int
+        ):
+            pending = self._pending.get(message["id"])
+            if pending and pending[0] == "mcpServerStatus/list":
+                # A single native server can report more than 100k schema nodes.
+                # The wire and depth bounds still apply to that one inventory.
+                item_limit = limit
+            elif pending and pending[0] == "thread/items/list" and self.config.stock_observations:
+                limit = self.config.frame_bytes
         if self.config.stock_observations and isinstance(message, dict) and "id" not in message:
             method, params = message.get("method"), message.get("params")
             limit = stock_notification_limit(method, params)
@@ -648,7 +661,7 @@ class CodexAppServerClient:
         try:
             if len(line) > limit:
                 raise OutputLimitExceeded(limit, unit="bytes", incoming=len(line))
-            bounded_payload_size(message, limit, max_items=_MAX_MESSAGE_ITEMS)
+            bounded_payload_size(message, limit, max_items=item_limit)
         except OutputLimitExceeded as error:
             raise CodexOutputLimit(
                 _buffer_observation(

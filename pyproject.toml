@@ -28,6 +28,7 @@ provider-runtime-worker = "provider_runtime.agent_runtime.worker:main"
 worker = [
     "claude-agent-sdk==0.2.130",
     "prompt-toolkit==3.0.53",
+    "wcwidth>=0.9.4,<1",
 ]
 claude-sdk = [
     "claude-agent-sdk>=0.2.130,<1",

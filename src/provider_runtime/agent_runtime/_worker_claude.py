@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,9 +16,10 @@ from typing import Any
 from uuid import uuid4
 
 from ._limits import _MAX_FINAL_TEXT_BYTES
+from ._review_items import fork_parts, launch_settings
 from ._worker_terminal import WorkerTerminal
 from .claude_sdk import ClaudeSdkAdapter
-from .errors import ProtocolDefect, SdkUnavailable
+from .errors import ProtocolDefect, SdkUnavailable, SessionMismatch
 from .worker import LAUNCH_ENVIRONMENT, Outcome
 
 
@@ -25,6 +27,9 @@ from .worker import LAUNCH_ENVIRONMENT, Outcome
 class _Root:
     result: asyncio.Future[Outcome]
     deadline: asyncio.Timeout
+    admitted: Callable[[str], None]
+    steer_receipt: asyncio.Future[str | None] | None = None
+    last_assistant: str | None = None
     id: str = field(default_factory=lambda: str(uuid4()))
     pending_steer: str | None = None
     steers: set[str] = field(default_factory=set)
@@ -33,7 +38,15 @@ class _Root:
 
 
 class ClaudeWorker:
-    def __init__(self, sdk: ModuleType, client: Any, terminal: WorkerTerminal) -> None:
+    def __init__(
+        self, sdk: ModuleType, client: Any, terminal: WorkerTerminal, thread: str, cwd: Path
+    ) -> None:
+        self.history = ClaudeSdkAdapter.session_history(thread, cwd)
+        self.thread_id = thread
+        self.cwd = cwd
+        self.settings: dict[str, Any] = {}
+        self.steer_roots: dict[str, str] = {}
+        self.cutoffs: dict[str, str] = {}
         self.sdk = sdk
         self.client = client
         self.terminal = terminal
@@ -73,7 +86,25 @@ class ClaudeWorker:
                 else sdk.PermissionResultDeny(message="permission denied by the owner")
             )
 
+        source = os.getenv("SKID_REVIEW_THREAD")
+        thread = str(uuid4())
+        if source:
+            cutoff = os.environ["SKID_REVIEW_CUTOFF"]
+            parts = fork_parts("claude", source, cutoff)
+            history = ClaudeSdkAdapter.session_history(source, cwd)
+            await asyncio.to_thread(history.verify, parts)
+            fork = await asyncio.to_thread(
+                sdk.fork_session,
+                source,
+                directory=str(cwd),
+                up_to_message_id=os.environ["SKID_REVIEW_CUTOFF"],
+            )
+            thread = fork.session_id
+            if thread == source:
+                raise ProtocolDefect("Claude returned the source session from a fork")
         options = sdk.ClaudeAgentOptions(
+            session_id=None if source else thread,
+            resume=thread if source else None,
             cli_path=executable,
             cwd=cwd,
             model=model,
@@ -102,7 +133,11 @@ class ClaudeWorker:
         except sdk.ClaudeSDKError:
             raise SdkUnavailable("Claude worker could not start its native session") from None
         try:
-            worker = cls(sdk, client, terminal)
+            worker = cls(sdk, client, terminal, thread, cwd)
+            if source:
+                await worker._read_settings(wait=5)
+                if os.environ["SKID_REVIEW_SETTINGS"] != worker.settings["settings_digest"]:
+                    raise SessionMismatch("The source profile, model, tools or permissions changed")
             async with asyncio.TaskGroup() as group:
                 receiver = group.create_task(worker._receive())
                 try:
@@ -111,6 +146,60 @@ class ClaudeWorker:
                     receiver.cancel()
         finally:
             await client.disconnect()
+
+    async def _read_settings(self, *, wait: float) -> None:
+        # The SDK exposes initialization and tool inventory. Its private control is
+        # the native source for applied model, effort and resolved permission rules.
+        init = await self.client.get_server_info()
+        effective = await self.client._query._send_control_request({"subtype": "get_settings"})
+        details = effective["effective"]
+        applied = effective["applied"]
+        # Servers register asynchronously at startup. Configured names alone
+        # cannot establish that a child has the same callable tools.
+        restrictions = {
+            key: details.get(key)
+            for key in (
+                "permissions",
+                "sandbox",
+                "enabledPlugins",
+                "hooks",
+                "allowedMcpServers",
+                "deniedMcpServers",
+            )
+        }
+        deadline = asyncio.get_running_loop().time() + wait
+        while True:
+            servers = (await self.client.get_mcp_status())["mcpServers"]
+            pending = any(s["status"] == "pending" for s in servers)
+            mcp = {
+                s["name"]: [
+                    s["status"],
+                    s.get("config"),
+                    sorted(s.get("tools", []), key=lambda tool: tool["name"]),
+                ]
+                for s in servers
+            }
+            self.settings = launch_settings(
+                self.cwd,
+                applied["model"],
+                applied.get("effort"),
+                [
+                    init["claude_code_version"],
+                    init["current_permission_mode"],
+                    init["sandbox_enabled"],
+                    restrictions,
+                    mcp,
+                ],
+            )
+            if not pending and (
+                not wait or self.settings["settings_digest"] == os.environ["SKID_REVIEW_SETTINGS"]
+            ):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                if pending:
+                    self.settings["settings_digest"] = ""
+                return
+            await asyncio.sleep(0.2)
 
     async def _send(self, prompt: str, text: str) -> None:
         async def _input() -> AsyncIterator[dict[str, Any]]:
@@ -126,16 +215,37 @@ class ClaudeWorker:
         except self.sdk.ClaudeSDKError:
             raise SdkUnavailable("Claude worker lost its native session") from None
 
-    async def steer(self, text: str) -> bool:
+    @property
+    def root_id(self) -> str | None:
+        return self.root.id if self.root else None
+
+    async def capture_settings(self) -> dict[str, Any]:
+        await self._read_settings(wait=0)
+        return self.settings
+
+    async def page(self, cursor: str) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.history.page, cursor, self.cutoffs.copy(), self.steer_roots.copy()
+        )
+
+    async def steer(self, text: str, action: str) -> str | None:
         root = self.root
         if root is None or root.pending_steer is not None or root.settled is not None:
-            return False
-        prompt = str(uuid4())
-        root.pending_steer = prompt
-        await self._send(prompt, text)
-        return True
+            return None
+        root.pending_steer = action
+        receipt: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        root.steer_receipt = receipt
+        await self._send(action, text)
+        # A running tool can defer the corroborating echo beyond any HTTP
+        # wait. Keep the original receipt attached to this native root.
+        await asyncio.wait((receipt, root.result), return_when=asyncio.FIRST_COMPLETED)
+        if receipt.done():
+            return receipt.result()
+        raise ProtocolDefect("Claude ended the root without recording the steer")
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, expected: str | None = None) -> None:
+        if expected and self.root_id != expected:
+            raise ValueError("turn ended")
         if self.root is not None or self.busy():
             try:
                 await self.client.interrupt()
@@ -145,12 +255,12 @@ class ClaudeWorker:
     def busy(self) -> bool:
         return bool(self.unowned) or self.synthetic
 
-    async def run(self, text: str) -> Outcome:
+    async def run(self, text: str, admitted: Callable[[str], None]) -> Outcome:
         if self.busy():
             return Outcome("failed", "busy")
         try:
             async with asyncio.timeout(None) as deadline:
-                root = _Root(asyncio.get_running_loop().create_future(), deadline)
+                root = _Root(asyncio.get_running_loop().create_future(), deadline, admitted)
                 self.root = root
                 await self._send(root.id, text)
                 return await root.result
@@ -215,9 +325,35 @@ class ClaudeWorker:
         if not isinstance(echo, list):
             echo = [message.get("user_message_uuid")]
         echoes = {identity for identity in echo if isinstance(identity, str)}
-        if root.pending_steer is not None and (
-            root.pending_steer in echoes or (command == root.pending_steer and state == "started")
+        native_id = message.get("uuid")
+        if (
+            (root.id in echoes or root.steers.intersection(echoes))
+            and kind in ("assistant", "user", "result")
+            and message.get("parent_tool_use_id") is None
         ):
+            if message.get("session_id") != self.thread_id:
+                raise ProtocolDefect("Claude changed sessions during an input")
+            root.admitted(root.id)
+        # Some top-level assistant/tool blocks omit user_message_uuids. The
+        # correlated result closes the turn; history independently proves this
+        # candidate closing UUID descends from the same user on the main chain.
+        if (
+            kind == "assistant"
+            and message.get("session_id") == self.thread_id
+            and message.get("parent_tool_use_id") is None
+            and isinstance(native_id, str)
+        ):
+            root.last_assistant = native_id
+        if (
+            kind in ("assistant", "result")
+            and root.pending_steer is not None
+            and root.pending_steer in echoes
+            and root.id in echoes
+            and message.get("session_id") == self.thread_id
+        ):
+            if root.steer_receipt is not None and not root.steer_receipt.done():
+                root.steer_receipt.set_result(root.id)
+            self.steer_roots[root.pending_steer] = root.id
             root.steers.add(root.pending_steer)
             root.pending_steer = None
             root.settled = None
@@ -229,6 +365,8 @@ class ClaudeWorker:
             and state in ("cancelled", "discarded", "refused")
         ):
             root.pending_steer = None
+            if root.steer_receipt is not None and not root.steer_receipt.done():
+                root.steer_receipt.set_result(None)
             self.terminal.show("steer discarded · claude did not start it")
             return root.settled
         if root.id not in echoes and not root.steers.intersection(echoes):
@@ -250,6 +388,8 @@ class ClaudeWorker:
         answer = message.get("result")
         outcome = Outcome("answered", answer=answer if isinstance(answer, str) else "")
         if root.pending_steer is None:
+            if root.last_assistant is not None:
+                self.cutoffs[root.id] = root.last_assistant
             return outcome
         root.settled = outcome
         root.deadline.reschedule(asyncio.get_running_loop().time() + 30)
