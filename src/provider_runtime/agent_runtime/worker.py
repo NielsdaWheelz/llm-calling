@@ -310,9 +310,7 @@ class Worker:
             self.queue_wake = None
         if self.turn is not None or self.controls or self.closed.is_set():
             return
-        for action, entry in self.inputs.entries.items():
-            if entry["state"] != "queued":
-                continue
+        for action, entry in self.inputs.queued():
             if self.terminal.interaction or self.provider.busy():
                 # No worker-owned turn will wake us for an unsolicited provider root.
                 self.queue_wake = asyncio.get_running_loop().call_later(0.25, self._drain_queue)
@@ -326,14 +324,29 @@ class Worker:
             self.turn = asyncio.create_task(self._turn(text, action))
             return
 
-    async def _review_steer(self, text: str, action: str) -> None:
+    async def _review_steer(self, text: str, action: str, expected_root: str) -> None:
         try:
+            if self.provider.root_id != expected_root or self.terminal.interaction:
+                self._record(action, "refused", reason="turn_changed")
+                return
+            if not self.provider.connected:
+                self._record(action, "refused", reason="target_changed")
+                return
+            # Record the attempted boundary before the provider can take or move the input.
+            self.inputs.entries[action]["steer_root"] = expected_root
+            self.inputs.save()
             accepted = await self.provider.steer(text, action)
             if accepted is None:
                 self._record(action, "refused", reason="turn_ended")
             else:
                 root, item = accepted
-                self._record(action, "steered", root=root, item=item)
+                self._record(
+                    action,
+                    "steered",
+                    root=root,
+                    item=item,
+                    reason="" if root == expected_root else "next_turn",
+                )
         except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
             self._record(action, "unknown")
         finally:
@@ -440,7 +453,9 @@ class Worker:
                 self.finished = asyncio.Event()
                 self.turn = asyncio.create_task(self._turn(text, action))
             else:
-                self.controls["steer"] = asyncio.create_task(self._review_steer(text, action))
+                self.controls["steer"] = asyncio.create_task(
+                    self._review_steer(text, action, active_root)
+                )
             try:
                 async with asyncio.timeout(25):
                     await event.wait()
@@ -772,6 +787,27 @@ class Worker:
                     elif thread != entry["thread"]:
                         response = {"state": "refused", "reason": "target_changed"}
                     elif op == "review-receipt":
+                        observe_steer = getattr(self.provider, "delivery_position", None)
+                        if (
+                            entry["state"] == "unknown"
+                            and entry.get("steer_root")
+                            and thread == self.provider.thread_id
+                            and observe_steer is not None
+                        ):
+                            try:
+                                async with asyncio.timeout(0.8):
+                                    observed = await observe_steer(action)
+                                if observed:
+                                    root, user = observed
+                                    self.inputs.settle(
+                                        action,
+                                        "steered",
+                                        root=root,
+                                        item=user,
+                                        reason="" if root == entry["steer_root"] else "next_turn",
+                                    )
+                            except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
+                                pass
                         if (
                             entry["state"] in ("accepted", "steered")
                             and not entry.get("accepted_item")

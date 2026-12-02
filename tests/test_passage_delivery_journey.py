@@ -169,3 +169,19 @@ async def test_cancelled_pending_input_cannot_fire_after_gateway_recovers(tmp_pa
         assert result == {"state": "refused", "reason": "draft_kept"}
         assert not provider.effects
         assert (await call("review-controls"))["editor"]["segments"] == [{"text": "still here"}]
+
+
+def test_queued_deliveries_keep_acceptance_order_on_restart(tmp_path):
+    from provider_runtime.agent_runtime._worker_review import ReviewInputs
+
+    path = tmp_path / "worker.json"
+    inputs = ReviewInputs(path, "thread", lambda: None)
+    actions = ("ffffffff-ffff-4fff-bfff-ffffffffffff", "11111111-1111-4111-8111-111111111111")
+    for action in actions:
+        _, fresh = inputs.reserve(
+            {"action_id": action, "thread": "thread", "mode": "queue", "scope": "note"}
+        )
+        assert fresh
+        inputs.queue(action, action)
+    reopened = ReviewInputs(path, "thread", lambda: None)
+    assert tuple(action for action, _ in reopened.queued()) == actions

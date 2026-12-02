@@ -103,6 +103,7 @@ class ReviewInputs:
                 "editor": {"id": str(uuid4()), "revision": 1, "segments": []},
                 "edits": {},
                 "entries": {},
+                "next_queue": 0,
             }
         self.data = data
         self.entries: dict[str, dict[str, Any]] = data["entries"]
@@ -255,9 +256,18 @@ class ReviewInputs:
         return entry, True
 
     def queue(self, action: str, text: str) -> None:
-        self.entries[action].update(state="queued", payload=text, queued=True)
+        self.data["next_queue"] += 1
+        self.entries[action].update(
+            state="queued", payload=text, queued=True, queue_order=self.data["next_queue"]
+        )
         self._finish_editor(action, "queued")
         self.save()
+
+    def queued(self) -> list[tuple[str, dict[str, Any]]]:
+        return sorted(
+            ((action, entry) for action, entry in self.entries.items() if entry["state"] == "queued"),
+            key=lambda value: value[1]["queue_order"],
+        )
 
     def settle(
         self, action: str, state: str, *, root: str = "", item: str = "", reason: str = ""

@@ -8,7 +8,7 @@ import logging
 import warnings
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from types import ModuleType
@@ -31,10 +31,18 @@ class _Root:
     partial: str = ""
     stream_id: str = ""
     stream_text: str = ""
+    steered: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _Steer:
+    action: str
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    ended: bool = False
 
 
 class ClaudeWorker:
-    can_steer = False
+    can_steer = True
 
     def __init__(
         self, sdk: ModuleType, client: Any, terminal: WorkerTerminal, thread: str, cwd: Path
@@ -47,6 +55,7 @@ class ClaudeWorker:
         self.client = client
         self.terminal = terminal
         self.root: _Root | None = None
+        self.steering: _Steer | None = None
         self.unowned: set[str] = set()
         self.synthetic = False
         self.connected = True
@@ -183,9 +192,35 @@ class ClaudeWorker:
         )
 
     async def steer(self, text: str, action: str) -> tuple[str, str] | None:
-        # Streamed input can roll over into a new root. There is no native
-        # conditional admission, so it cannot implement the steer operation.
-        return None
+        original = self.root
+        if (
+            original is None
+            or original.result.done()
+            or self.steering is not None
+            or self.busy()
+            or not self.connected
+        ):
+            return None
+        steering = self.steering = _Steer(action)
+        try:
+            await self._send(action, text)
+            while self.connected:
+                await steering.changed.wait()
+                steering.changed.clear()
+                # The SDK can replay an action before the journal append is visible.
+                for _ in range(4):
+                    position = await self.delivery_position(action)
+                    if position:
+                        if position[0] == original.id:
+                            original.steered.add(action)
+                            self.unowned.discard(action)
+                        return position
+                    await asyncio.sleep(0.05)
+                if steering.ended:
+                    break
+            raise ProtocolDefect("Claude did not prove the delivered user item")
+        finally:
+            self.steering = None
 
     async def interrupt(self, expected: str | None = None) -> None:
         if expected and self.root_id != expected:
@@ -199,8 +234,12 @@ class ClaudeWorker:
     def busy(self) -> bool:
         return bool(self.unowned) or self.synthetic
 
+    async def delivery_position(self, action: str) -> tuple[str, str] | None:
+        return await asyncio.to_thread(self.history.delivery_position, action)
+
     async def accepted_item(self, action: str, root: str) -> str:
-        return await asyncio.to_thread(self.history.accepted_item, action, root)
+        position = await self.delivery_position(action)
+        return position[1] if position and position[0] == root else ""
 
     async def run(
         self, text: str, admitted: Callable[[str, str], None], action: str | None = None
@@ -227,6 +266,8 @@ class ClaudeWorker:
             self.terminal.show("provider connection lost")
         finally:
             self.connected = False
+            if self.steering:
+                self.steering.changed.set()
             root = self.root
             if root is not None and not root.result.done():
                 root.result.set_exception(SdkUnavailable("Claude ended the result stream"))
@@ -241,7 +282,10 @@ class ClaudeWorker:
             kind = message.get("type")
             command = message.get("command_uuid")
             state = message.get("state") if kind == "command_lifecycle" else None
-            if isinstance(command, str) and (root is None or command != root.id):
+            own = root and (
+                command == root.id or isinstance(command, str) and command in root.steered
+            )
+            if isinstance(command, str) and not own:
                 if state == "started":
                     self.unowned.add(command)
                 elif state in ("completed", "cancelled", "discarded", "refused"):
@@ -251,6 +295,25 @@ class ClaudeWorker:
                 if kind in ("stream_event", "assistant", "user", "result"):
                     self.synthetic = kind != "result"
                 continue
+            if (
+                (steering := self.steering)
+                and message.get("session_id") == self.thread_id
+                and message.get("parent_tool_use_id") is None
+            ):
+                echoes = message.get("user_message_uuids") or [message.get("user_message_uuid")]
+                if (
+                    command == steering.action
+                    or kind == "user"
+                    and message.get("uuid") == steering.action
+                    or isinstance(echoes, list)
+                    and steering.action in echoes
+                ):
+                    steering.ended = (
+                        steering.ended
+                        or state in ("completed", "cancelled", "discarded", "refused")
+                        or kind == "result"
+                    )
+                    steering.changed.set()
             if root is None or root.result.done():
                 continue
             if (
@@ -289,12 +352,13 @@ class ClaudeWorker:
         )
         if kind == "user" and native_id == root.id and local:
             root.admitted(root.id, "")
-        if root.id in echo and kind in ("assistant", "user", "result"):
+        correlated = root.id in echo or any(item in echo for item in root.steered)
+        if correlated and kind in ("assistant", "user", "result"):
             if message.get("session_id") != self.thread_id:
                 raise ProtocolDefect("Claude changed sessions during an input")
             if local:
                 root.admitted(root.id, "")
-        if root.id not in echo:
+        if not correlated:
             return None
         if kind == "assistant":
             self._progress(root, message)

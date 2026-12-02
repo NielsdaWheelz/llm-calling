@@ -235,25 +235,22 @@ class ClaudeHistory:
                     "previous_cursor": f"row:{previous}" if previous else "",
                 }
 
-    def accepted_item(self, action: str, root: str) -> str:
-        if not root:
-            return ""
+    def delivery_position(self, action: str) -> tuple[str, str] | None:
         path = self.locate(self.thread, str(self.cwd))
         if path is None:
-            return ""
+            return None
         with self.lock, path.open("rb") as stream:
             self._refresh(stream)
             candidates = [
                 addr
                 for addr in self.visible
                 if addr["type"] == "user"
-                and addr["turn"] == root
                 and (addr["uuid"] == action or addr.get("steer") == action)
             ]
             if len(candidates) != 1:
-                return ""
+                return None
             items = self._blocks(stream, candidates[0])
             user = [
                 item["source"]["item"] for item in items if item["source"]["itemKind"] == "user"
             ]
-            return user[0] if len(user) == 1 else ""
+            return (candidates[0]["turn"], user[0]) if len(user) == 1 else None
