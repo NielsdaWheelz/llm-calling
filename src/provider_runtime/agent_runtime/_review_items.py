@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import Any
 
 from .errors import SessionMismatch
+
+PROJECTION = 1
 
 
 def block(
@@ -19,6 +19,7 @@ def block(
 ) -> dict[str, Any]:
     return {
         "id": item,
+        "sealed": bool(cutoff),
         "source": {
             "kind": "item",
             "provider": provider,
@@ -26,6 +27,7 @@ def block(
             "turn": turn,
             "item": item,
             "itemKind": kind,
+            "projection": PROJECTION,
             **({"cutoff": cutoff} if cutoff else {}),
         },
         "visibleText": visible_text(text),
@@ -39,59 +41,39 @@ def visible_text(text: str) -> str:
     )
 
 
-def text_parts(content: object) -> str:
+def display_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def tool_content(content: object) -> str:
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
         return ""
-    return "\n".join(
-        part["text"]
-        for part in content
-        if isinstance(part, dict)
-        and part.get("type") == "text"
-        and isinstance(part.get("text"), str)
-    )
-
-
-def fork_parts(provider: str, thread: str, cutoff: str) -> list[dict[str, Any]]:
-    with Path(os.environ["SKID_REVIEW_EVIDENCE"]).open("rb") as f:
-        data = f.read(65537)
-    if len(data) > 65536:
-        raise SessionMismatch("Historical evidence exceeds the review request bound")
-    parts = json.loads(data)["parts"]
-    if (
-        not parts
-        or any(
-            part["source"].get("kind") != "item"
-            or part["source"].get("provider") != provider
-            or part["source"].get("thread") != thread
-            or not part["source"].get("cutoff")
-            for part in parts
-        )
-        or parts[-1]["source"]["cutoff"] != cutoff
-    ):
-        raise SessionMismatch("Historical evidence has no single completed cutoff")
-    return parts
-
-
-def verify_window(part: dict[str, Any], text: str) -> None:
-    start = part["windowStart"]
-    window = part["windowText"].encode()
-    if (
-        not 0 <= start <= part["startByte"] < part["endByte"] <= start + len(window)
-        or text.encode()[start : start + len(window)] != window
-    ):
-        raise SessionMismatch("The retained provider passage changed")
-
-
-def launch_settings(
-    cwd: Path, model: str | None, effort: str | None, authority: object
-) -> dict[str, Any]:
-    settings = {"cwd": str(cwd), "model": model, "effort": effort}
-    digest = hashlib.sha256(
-        json.dumps([settings, authority], sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return {**settings, "settings_digest": digest}
+    shown = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        match part:
+            case {"type": "text" | "inputText", "text": str(text)}:
+                shown.append(text)
+            case {"type": "image" | "image_url" | "inputImage"}:
+                shown.append("[image]")
+            case {"type": "document"}:
+                shown.append("[document]")
+            case {"type": "audio" | "inputAudio"}:
+                shown.append("[audio]")
+            case {"type": "resource", "resource": {"text": str(text)}}:
+                shown.append(text)
+            case {"type": "resource_link", "uri": str(uri)}:
+                shown.append(uri)
+            case {"type": "resource" | "resource_link"}:
+                shown.append("[resource]")
+            case {"type": "tool_use", "name": str(name), "input": arguments}:
+                shown.append(f"{name}\n{display_json(arguments)}")
+            case {"type": "tool_reference", "tool_name": str(name)}:
+                shown.append(f"[tool: {name}]")
+    return "\n".join(shown)
 
 
 async def bounded_page(

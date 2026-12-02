@@ -1002,14 +1002,7 @@ class CodexControl:
                 and error.detail.startswith("invalid cursor:")
             ):
                 raise CodexControlError("history_changed", "NotSent") from None
-            if (
-                self._native_owners
-                and method == "thread/turns/list"
-                and error.code == -32600
-                and error.detail
-                == f"thread {params.get('threadId')} is not materialized yet; "
-                "thread/turns/list is unavailable before first user message"
-            ):
+            if self._native_owners and error.is_unmaterialized_history(params.get("threadId")):
                 raise _HistoryNotMaterialized() from None
             if (
                 method == "turn/interrupt"
