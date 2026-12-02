@@ -325,3 +325,35 @@ def test_public_nested_tool_result_keeps_order_and_omits_hidden_fields() -> None
         "[image]",
         "visible resource",
     ]
+
+
+@pytest.mark.asyncio
+async def test_history_window_marks_where_the_original_item_ends() -> None:
+    from provider_runtime.agent_runtime._review_items import bounded_page
+
+    endpoint = block("codex", "thread", "turn", "reply", "agentMessage", "turn", "x" * 1_080_000)
+    gap = block(
+        "codex", "thread", "turn", "tool", "commandExecution", "turn", "a" + "\u0301" * 540_000
+    )
+    later = block("codex", "thread", "turn", "later", "agentMessage", "turn", "later reply")
+
+    async def read(cursor: str) -> dict:
+        assert cursor == ""
+        return {"blocks": [endpoint, gap, later], "next_cursor": ""}
+
+    first = await bounded_page(read, "")
+    assert first["blocks"][0].get("moreInItem") is True
+    assert not first["omitted_before"]
+    ending = await bounded_page(read, first["next_cursor"])
+    assert ending["blocks"][0]["source"] == endpoint["source"]
+    assert not ending["blocks"][0].get("moreInItem", False)
+    assert not ending["omitted_before"]
+    assert ending["blocks"][0]["startByte"] + len(
+        ending["blocks"][0]["visibleText"].encode()
+    ) == len(endpoint["visibleText"].encode())
+    after = await bounded_page(read, ending["next_cursor"])
+    assert after["omitted_before"]
+    assert [(b["source"]["item"], b["startByte"]) for b in after["blocks"]] == [("later", 0)]
+    assert not after["blocks"][0].get("moreInItem", False)
+    for page in (first, ending, after):
+        assert len(json.dumps(page, ensure_ascii=False).encode()) <= 1 << 20

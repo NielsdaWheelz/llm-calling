@@ -112,7 +112,10 @@ async def bounded_page(
             end = len(raw)
             if wire_size > budget:
                 # The prefix cost on the wire is monotone even with JSON escapes.
-                overhead = wire_size - len(json.dumps(remaining, ensure_ascii=False).encode())
+                window["moreInItem"] = True
+                overhead = len(
+                    json.dumps({**window, "visibleText": ""}, ensure_ascii=False).encode()
+                )
                 lo, hi = 0, min(len(remaining), budget)
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
