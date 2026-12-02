@@ -781,16 +781,17 @@ class Worker:
                     and mode in ("direct", "queue")
                 ):
                     response = await self._review_input(request)
-                case {"op": op, "action_id": str(action), "thread": str(thread)} if op in (
-                    "review-receipt",
-                    "review-stop",
-                ) and _valid_uuid(action):
+                case {
+                    "op": "review-receipt",
+                    "action_id": str(action),
+                    "thread": str(thread),
+                } if _valid_uuid(action):
                     entry = self.inputs.entries.get(action)
                     if entry is None:
                         response = {"state": "missing"}
                     elif thread != entry["thread"]:
                         response = {"state": "refused", "reason": "target_changed"}
-                    elif op == "review-receipt":
+                    else:
                         observe_steer = getattr(self.provider, "delivery_position", None)
                         if (
                             entry["state"] == "unknown"
@@ -833,31 +834,6 @@ class Worker:
                             except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
                                 pass
                         response = self.inputs.receipt(entry)
-                    elif (
-                        self.turn is not None
-                        and request.get("observed_root")
-                        and request["observed_root"]
-                        == entry.get("actual_root")
-                        == self.provider.root_id
-                        and thread == self.provider.thread_id
-                        and "interrupt" not in self.controls
-                    ):
-                        stop = asyncio.create_task(
-                            self.provider.interrupt(request["observed_root"])
-                        )
-                        self.controls["interrupt"] = stop
-                        try:
-                            await stop
-                            response = {"state": "stopped"}
-                        except ValueError:
-                            response = {"state": "refused", "reason": "turn_ended"}
-                        except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
-                            response = {"state": "unknown"}
-                        finally:
-                            self.controls.pop("interrupt")
-                            self._drain_queue()
-                    else:
-                        response = {"state": "refused", "reason": "turn_ended"}
                 case {"op": "review_page", "account": str(account)} if account:
                     reading = asyncio.create_task(self._view_page(request, account))
                     disconnect = asyncio.create_task(reader.read(1))
