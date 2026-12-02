@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
+import tempfile
 from collections.abc import AsyncGenerator, Callable, Mapping
-from dataclasses import asdict, dataclass, is_dataclass
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -150,6 +153,53 @@ class CodexStdioEndpoint:
     environment: Mapping[str, str]
 
 
+@dataclass(frozen=True, slots=True)
+class ManagedCodexEndpoint(CodexUnixEndpoint):
+    process: asyncio.subprocess.Process
+    draining: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
+
+    async def drain(self) -> bool:
+        if not self.draining.is_set():
+            if self.process.returncode is not None:
+                return False
+            self.draining.set()
+            try:
+                self.process.send_signal(signal.SIGHUP)
+            except ProcessLookupError:
+                return False
+        return await asyncio.shield(self.process.wait()) == 0
+
+
+@asynccontextmanager
+async def managed_codex_endpoint(
+    executable: Path, environment: Mapping[str, str], *, owner_fd: int | None = None
+) -> AsyncGenerator[ManagedCodexEndpoint, None]:
+    # macOS limits Unix socket paths to 104 bytes. The directory is private.
+    with tempfile.TemporaryDirectory(prefix="skid-codex-", dir="/tmp") as directory:
+        path = Path(directory) / "rpc"
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            "app-server",
+            "--listen",
+            f"unix://{path}",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=environment,
+            pass_fds=(owner_fd,) if owner_fd is not None else (),
+        )
+        endpoint = ManagedCodexEndpoint(path, process)
+        try:
+            async with asyncio.timeout(_OPERATION_TIMEOUT_SECONDS):
+                while not path.is_socket():
+                    if process.returncode is not None:
+                        raise CodexConnectionUnavailable()
+                    await asyncio.sleep(0.025)
+            yield endpoint
+        finally:
+            await endpoint.drain()
+
+
 class _StdioConnection:
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self.process = process
@@ -188,6 +238,7 @@ class CodexAppServerConfig:
     experimental_api: bool = False
     callbacks: bool = False
     stock_observations: bool = False
+    managed_session: bool = False
 
     @property
     def frame_bytes(self) -> int:
@@ -200,6 +251,12 @@ class CodexAppServerConfig:
             raise ValueError("Codex app-server requires an explicit endpoint")
         if self.request_policy not in ("deny_owned", "ask_owned", "observe_only"):
             raise ValueError("Codex app-server request policy is invalid")
+        if self.managed_session and not (
+            isinstance(self.endpoint, ManagedCodexEndpoint)
+            and self.stock_observations
+            and self.request_policy == "ask_owned"
+        ):
+            raise ValueError("managed sessions require a private interactive app-server")
         if type(self.experimental_api) is not bool:
             raise ValueError("Codex experimental API selection must be boolean")
         if type(self.stock_observations) is not bool or (
@@ -248,8 +305,17 @@ type CodexServerMessage = CodexNotification | CodexServerRequest
 class CodexAppServerResponseError(Exception):
     """One valid, correlated JSON-RPC error response with sanitized detail."""
 
-    def __init__(self, method: str, code: int, detail: str, data: object = None) -> None:
+    def __init__(
+        self,
+        method: str,
+        code: int,
+        detail: str,
+        data: object = None,
+        *,
+        request_id: int | None = None,
+    ) -> None:
         super().__init__(f"Codex app-server {method} request failed ({code}): {detail}")
+        self.request_id = request_id
         self.method = method
         self.code = code
         self.detail = detail
@@ -321,6 +387,7 @@ class CodexAppServerClient:
         self.on_raw_queue_loss: Callable[[CodexRawQueueLimit], None] | None = None
         self._connection: ClientConnection | _StdioConnection | None = None
         self._thread_id: str | None = None
+        self.children: dict[str, str] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
         self._pending: dict[
@@ -335,11 +402,15 @@ class CodexAppServerClient:
         self._queued_bytes = 0
         self._next_request_id = 1
         self._server_request_ids: set[tuple[type[object], object]] = set()
-        self._dynamic_requests: dict[tuple[type[object], object], dict[str, object]] = {}
+        self._owned_requests: dict[tuple[type[object], object], CodexServerRequest] = {}
         self._failure: ProtocolDefect | CodexConnectionUnavailable | None = None
         self._closing = False
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
+
+    @property
+    def pending_callbacks(self) -> tuple[CodexServerRequest, ...]:
+        return tuple(self._owned_requests.values())
 
     async def __aenter__(self) -> CodexAppServerClient:
         try:
@@ -400,7 +471,7 @@ class CodexAppServerClient:
             raise CodexConnectionUnavailable()
         self._reader_task = asyncio.create_task(self._reader_loop())
         capabilities: dict[str, object] = {"experimentalApi": self.config.experimental_api}
-        if self.config.stock_observations:
+        if self.config.stock_observations and not self.config.managed_session:
             capabilities["optOutNotificationMethods"] = [
                 "turn/diff/updated",
                 "item/fileChange/patchUpdated",
@@ -437,6 +508,7 @@ class CodexAppServerClient:
         on_write: Callable[[], None] | None = None,
         timeout_seconds: float = _OPERATION_TIMEOUT_SECONDS,
         on_error: Callable[[CodexAppServerResponseError], None] | None = None,
+        on_result_id: Callable[[int], None] | None = None,
     ) -> object:
         self._require_method(method)
         self._require_live()
@@ -470,7 +542,10 @@ class CodexAppServerClient:
             raise
         try:
             async with asyncio.timeout(timeout_seconds):
-                return await asyncio.shield(future)
+                result = await asyncio.shield(future)
+                if on_result_id:
+                    on_result_id(request_id)
+                return result
         except TimeoutError:
             future.add_done_callback(self._consume_future)
             raise CodexConnectionUnavailable() from None
@@ -512,6 +587,19 @@ class CodexAppServerClient:
         except asyncio.CancelledError:
             await asyncio.shield(self._close_task)
             raise
+
+    async def drain_managed(self) -> bool:
+        endpoint = self.config.endpoint
+        if not isinstance(endpoint, ManagedCodexEndpoint):
+            return False
+        # On socket transports a single SIGHUP closes native turn admission and
+        # waits for permits and running turns. Preserve the connection for approvals.
+        return await endpoint.drain()
+
+    @property
+    def draining(self) -> bool:
+        endpoint = self.config.endpoint
+        return isinstance(endpoint, ManagedCodexEndpoint) and endpoint.draining.is_set()
 
     async def _close_connection(self) -> None:
         self._closed = True
@@ -571,11 +659,28 @@ class CodexAppServerClient:
         self._thread_id = thread_id
         if self._failure is not None:
             raise self._failure
+        provisional: dict[CodexRequestId, str] = {}
         for _ in range(self._messages.qsize()):
             message, size = self._messages.get_nowait()
             if isinstance(message, _TransportFailure):
                 raise message.error
-            if self._belongs_to_thread(message.params):
+            if isinstance(message, CodexNotification):
+                self._observe_child(message.method, message.params)
+            keep = self._belongs_to_thread(message.params)
+            scope = message.params.get("threadId")
+            if not keep and self.config.managed_session and isinstance(scope, str):
+                # The native resume reply can follow a child decision. Preserve
+                # only the same provisional request and cancellation as the live route.
+                if isinstance(message, CodexServerRequest) and message.kind == "permission":
+                    provisional[message.request_id] = scope
+                    keep = True
+                elif (
+                    isinstance(message, CodexNotification)
+                    and message.method == "serverRequest/resolved"
+                ):
+                    resolved = message.params.get("requestId")
+                    keep = isinstance(resolved, (str, int)) and provisional.get(resolved) == scope
+            if keep:
                 self._messages.put_nowait((message, size))
             else:
                 self._queued_bytes -= size
@@ -586,7 +691,35 @@ class CodexAppServerClient:
         thread = params.get("thread")
         if thread_id is None and isinstance(thread, Mapping):
             thread_id = thread.get("id")
-        return self._thread_id is None or thread_id in (None, self._thread_id)
+        return (
+            self._thread_id is None
+            or thread_id in (None, self._thread_id)
+            or isinstance(thread_id, str)
+            and thread_id in self.children
+        )
+
+    @staticmethod
+    def child_parent(thread: Mapping[str, object]) -> str | None:
+        source = thread.get("source")
+        agent = source.get("subAgent") if isinstance(source, dict) else None
+        spawn = agent.get("thread_spawn") if isinstance(agent, dict) else None
+        parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+        if isinstance(parent, str) and thread.get("parentThreadId") in (None, parent):
+            return parent
+        return None
+
+    def _observe_child(self, method: str, params: Mapping[str, object]) -> None:
+        if not self.config.managed_session or self._thread_id is None:
+            return
+        if method == "thread/started":
+            thread = params.get("thread")
+            if not isinstance(thread, dict):
+                return
+            parent = self.child_parent(thread)
+            child = thread.get("id")
+            if isinstance(child, str) and isinstance(parent, str):
+                if parent == self._thread_id or parent in self.children:
+                    self.children[child] = parent
 
     async def _reader_loop(self) -> None:
         from websockets.exceptions import ConnectionClosed, PayloadTooBig
@@ -658,7 +791,15 @@ class CodexAppServerClient:
                 # A single native server can report more than 100k schema nodes.
                 # The wire and depth bounds still apply to that one inventory.
                 item_limit = limit
-            elif pending and pending[0] == "thread/items/list" and self.config.stock_observations:
+            elif (
+                pending
+                and self.config.stock_observations
+                and (
+                    pending[0] == "thread/items/list"
+                    or self.config.managed_session
+                    and pending[0] == "thread/items/read"
+                )
+            ):
                 limit = self.config.frame_bytes
         if self.config.stock_observations and isinstance(message, dict) and "id" not in message:
             method, params = message.get("method"), message.get("params")
@@ -667,6 +808,11 @@ class CodexAppServerClient:
                 item = params.get("item") if isinstance(params, dict) else None
                 if isinstance(item, dict) and item.get("type") == "agentMessage":
                     limit = STOCK_FRAME_BYTES
+            if self.config.managed_session and method in (
+                "turn/diff/updated",
+                "item/fileChange/patchUpdated",
+            ):
+                limit = STOCK_FRAME_BYTES
         try:
             if len(line) > limit:
                 raise OutputLimitExceeded(limit, unit="bytes", incoming=len(line))
@@ -711,38 +857,57 @@ class CodexAppServerClient:
             # Worker requests are intentionally left pending for a native TUI. Never
             # turn a subscription race into a competing approval response.
             return
+        self._observe_child(method, params)
+        pending_child = False
         if not self._belongs_to_thread(params):
-            return
+            # Native can request a child decision before the parent's activity
+            # reaches our consumer. The managed worker verifies lineage before
+            # displaying or answering it. Other clients retain their scope.
+            if not self.config.managed_session or not isinstance(params.get("threadId"), str):
+                return
+            if "id" in message and _SERVER_REQUEST_DENIALS.get(method, (None,))[0] == "permission":
+                pending_child = True
+            elif method == "serverRequest/resolved":
+                resolved = params.get("requestId")
+                self._require_request_id(resolved)
+                original = self._owned_requests.get((type(resolved), resolved))
+                if original is None or original.params.get("threadId") != params["threadId"]:
+                    return
+            else:
+                return
         if "id" not in message:
             if method == "serverRequest/resolved":
                 resolved = params.get("requestId")
+                self._require_request_id(resolved)
                 identity = (type(resolved), resolved)
-                self._dynamic_requests.pop(identity, None)
+                if self.config.managed_session:
+                    original = self._owned_requests.get(identity)
+                    if original is None or original.params["threadId"] != params.get("threadId"):
+                        return
+                self._owned_requests.pop(identity, None)
                 self._server_request_ids.discard(identity)
             self._enqueue(CodexNotification(method=method, params=params), size=size)
             return
-        if self._thread_id is None or params.get("threadId") != self._thread_id:
+        thread = params.get("threadId")
+        if (
+            self._thread_id is None
+            or not isinstance(thread, str)
+            or (thread != self._thread_id and thread not in self.children and not pending_child)
+        ):
             raise ProtocolDefect("Codex server request omitted its managed thread identity")
         request_id = message["id"]
         self._require_request_id(request_id)
         identity = (type(request_id), request_id)
         if method == "item/tool/call" and self.config.callbacks:
-            previous = self._dynamic_requests.get(identity)
-            if previous is not None and previous != params:
+            request = CodexServerRequest(cast(CodexRequestId, request_id), method, params, "tool")
+            previous = self._owned_requests.get(identity)
+            if previous is not None and previous != request:
                 raise ProtocolDefect("Codex dynamic request changed bytes under one identity")
-            if previous is None and len(self._dynamic_requests) >= _MAX_MESSAGE_ITEMS:
+            if previous is None and len(self._owned_requests) >= _MAX_MESSAGE_ITEMS:
                 raise ProtocolDefect("Codex pending callback requests exceeded their finite bound")
-            self._dynamic_requests[identity] = params
+            self._owned_requests[identity] = request
             self._server_request_ids.add(identity)
-            self._enqueue(
-                CodexServerRequest(
-                    request_id=cast(CodexRequestId, request_id),
-                    method=method,
-                    params=params,
-                    kind="tool",
-                ),
-                size=size,
-            )
+            self._enqueue(request, size=size)
             return
         if identity in self._server_request_ids:
             raise ProtocolDefect("Codex app-server repeated a server request identity")
@@ -752,19 +917,12 @@ class CodexAppServerClient:
         denial = _SERVER_REQUEST_DENIALS.get(method)
         if denial is not None:
             kind, result = denial
+            request = CodexServerRequest(cast(CodexRequestId, request_id), method, params, kind)
             if kind == "permission" and self.config.request_policy == "ask_owned":
-                self._dynamic_requests[identity] = params
+                self._owned_requests[identity] = request
             else:
                 await self._write({"id": request_id, "result": result})
-            self._enqueue(
-                CodexServerRequest(
-                    request_id=cast(CodexRequestId, request_id),
-                    method=method,
-                    params=params,
-                    kind=kind,
-                ),
-                size=size,
-            )
+            self._enqueue(request, size=size)
             return
         forbidden_authority = _FORBIDDEN_AUTHORITY_REQUESTS.get(method)
         if forbidden_authority is not None:
@@ -818,7 +976,9 @@ class CodexAppServerClient:
             if type(code) is not int or not isinstance(text, str) or not text:
                 raise ProtocolDefect("Codex app-server error response was malformed")
             detail = sanitize_provider_text(text, limit=512)
-            failure = CodexAppServerResponseError(method, code, detail, error.get("data"))
+            failure = CodexAppServerResponseError(
+                method, code, detail, error.get("data"), request_id=request_id
+            )
             if on_error is not None:
                 on_error(failure)
             future.set_exception(failure)
@@ -826,7 +986,11 @@ class CodexAppServerClient:
             return
         if method in ("thread/start", "thread/resume", "thread/fork"):
             result = self._mapping(message["result"], "thread response")
-            self._thread_id = self._response_thread_id(result, method)
+            thread_id = self._response_thread_id(result, method)
+            # A managed fork creates a durable sibling. Its receipt must not
+            # change which conversation owns subsequent events and requests.
+            if not self.config.managed_session or self._thread_id is None:
+                self._thread_id = thread_id
         future.set_result(message["result"])
         self._pending.pop(request_id)
 
@@ -838,15 +1002,26 @@ class CodexAppServerClient:
         on_write: Callable[[], None] | None = None,
     ) -> None:
         identity = (type(request_id), request_id)
-        if identity not in self._dynamic_requests:
+        if not self.config.managed_session and identity not in self._owned_requests:
             raise ProtocolDefect("Codex callback reply does not identify a pending owned request")
-        await self._write({"id": request_id, "result": result}, on_write=on_write)
+
+        def begin_reply() -> None:
+            if self.config.managed_session and identity not in self._owned_requests:
+                # A matching native resolution beat the write lock.
+                raise asyncio.CancelledError
+            if on_write is not None:
+                on_write()
+            if self.config.managed_session:
+                # Resolution during a write cannot prove the response never started.
+                del self._owned_requests[identity]
+
+        await self._write({"id": request_id, "result": result}, on_write=begin_reply)
         self.complete_callback(request_id)
 
     def complete_callback(self, request_id: CodexRequestId) -> None:
         """Retire a written reply or a natively completed owned callback; send nothing."""
         identity = (type(request_id), request_id)
-        self._dynamic_requests.pop(identity, None)
+        self._owned_requests.pop(identity, None)
         self._server_request_ids.discard(identity)
 
     @property

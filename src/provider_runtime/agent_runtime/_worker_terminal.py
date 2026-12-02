@@ -2,66 +2,78 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any, Literal
-from uuid import uuid4
+from bisect import bisect_right
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import set_app
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.search import stop_search
 from wcwidth import iter_graphemes
 
 from ._review_items import visible_text
+from ._review_view import ReviewView
 from ._worker_review import ReviewInputs, segment_units
-
-type Interaction = Literal["approval", "question"]
-
-
-@dataclass
-class _Prompt:
-    id: str
-    kind: Interaction
-    message: str
-    instructions: str
-    accepts: Callable[[str], bool]
-    answer: asyncio.Future[str]
 
 
 class WorkerTerminal:
-    def __init__(self, submit: Callable[[str], None], interrupt: Callable[[], None]) -> None:
-        self._prompts: list[_Prompt] = []
+    def __init__(
+        self,
+        submit: Callable[[str], None],
+        control: Callable[[], Coroutine[Any, Any, None]],
+        reply: Callable[[str, str], Coroutine[Any, Any, None]],
+    ) -> None:
+        self.review_view = ReviewView()
+        self._approval: dict[str, Any] | None = None
         self._editor: ReviewInputs | None = None
         self._caret = 0
+        self._draft_positions = [0]
+        self._parked_draft: Document | None = None
         self._later = ""
-        typing = Condition(lambda: not self._prompts)
+        typing = Condition(lambda: self._approval is None)
         keys = KeyBindings()
+
+        @keys.add("c-r", filter=~typing, eager=True)
+        @keys.add("c-s", filter=~typing, eager=True)
+        def _keep_answer_focused(event: KeyPressEvent) -> None:
+            pass
 
         @keys.add("c-c", eager=True)
         def _interrupt(event: KeyPressEvent) -> None:
-            if self._prompts:
+            if self._approval is not None:
                 event.current_buffer.reset()
-            interrupt()
+            event.app.create_background_task(control())
 
         @keys.add("enter", eager=True)
         def _submit(event: KeyPressEvent) -> None:
-            if not self._prompts:
+            prompt = self._approval
+            if prompt is None:
                 submit("direct")
                 return
-            buffer = event.current_buffer
-            text = buffer.text
-            buffer.reset()
-            if not self.answer(self._prompts[0].id, text):
-                self.show(self._prompts[0].instructions)
+            answer = event.current_buffer.text
+            if reason := prompt.get("answer_unavailable_reason"):
+                self.show(reason)
+            elif answer not in prompt["choices"]:
+                self.show(prompt["instructions"])
+            else:
+                event.current_buffer.reset()
+                event.app.create_background_task(reply(prompt["id"], answer))
 
         @keys.add("tab", filter=typing, eager=True)
         def _queue(event: KeyPressEvent) -> None:
             submit("queue")
 
+        # The display buffer is read-only. Its default search keys are draft text here.
+        @keys.add("n", filter=typing)
+        @keys.add("N", filter=typing)
+        @keys.add("/", filter=typing)
+        @keys.add("?", filter=typing)
         @keys.add(Keys.Any, filter=typing)
         @keys.add(Keys.BracketedPaste, filter=typing, eager=True)
         def _type(event: KeyPressEvent) -> None:
@@ -114,6 +126,11 @@ class WorkerTerminal:
             self._label, key_bindings=keys, multiline=True
         )
         self._input.default_buffer.read_only = typing
+        self._input.default_buffer.on_cursor_position_changed += self._move_caret
+
+    def _move_caret(self, buffer: Buffer) -> None:
+        if self._approval is None and not (self._editor and self._editor.claimed()):
+            self._caret = bisect_right(self._draft_positions, buffer.cursor_position) - 1
 
     def attach(self, editor: ReviewInputs) -> None:
         self._editor = editor
@@ -159,7 +176,7 @@ class WorkerTerminal:
         self.changed()
 
     def changed(self) -> None:
-        if self._prompts:
+        if self._approval is not None:
             return
         if self._later and self._editor and not self._editor.claimed() and not self.draft:
             text, self._later = self._later, ""
@@ -170,18 +187,25 @@ class WorkerTerminal:
         units = self._units()
         self._caret = min(self._caret, len(units))
         display = []
+        positions = [0]
         number = 0
         for unit in units:
             if not isinstance(unit, str):
                 number += 1
                 unit = f"[{number}]"
             display.append(unit)
-        position = sum(len(part) for part in display[: self._caret])
+            positions.append(positions[-1] + len(unit))
+        self._draft_positions = positions
+        position = positions[self._caret]
         text = "".join(display)
         if self._later:
             text += f"  · local text: {self._later}"
             if self._editor and self._editor.claimed():
                 position = len(text)
+        parked, self._parked_draft = self._parked_draft, None
+        # Restore the exact visible position only if it still describes this draft.
+        if parked is not None and parked.text == text:
+            position = parked.cursor_position
         self._input.default_buffer.set_document(Document(text, position), bypass_readonly=True)
         self._input.app.invalidate()
 
@@ -193,79 +217,32 @@ class WorkerTerminal:
     def draft(self) -> bool:
         return bool(self._editor and self._editor.editor["segments"])
 
-    @property
-    def interaction(self) -> Interaction | None:
-        return self._prompts[0].kind if self._prompts else None
-
-    @property
-    def pending_interaction(self) -> dict[str, str] | None:
-        if self._prompts and not self._prompts[0].answer.done():
-            prompt = self._prompts[0]
-            return {
-                "id": prompt.id,
-                "kind": prompt.kind,
-                "message": visible_text(prompt.message),
-                "instructions": visible_text(prompt.instructions),
-            }
-        return None
-
-    def answer(self, interaction: str, text: str) -> bool:
-        if not self._prompts:
-            return False
-        prompt = self._prompts[0]
-        if prompt.id != interaction or prompt.answer.done() or not prompt.accepts(text):
-            return False
-        prompt.answer.set_result(text)
-        return True
-
     def _label(self) -> str:
-        if not self._prompts:
-            return "> "
-        return "approve> " if self._prompts[0].kind == "approval" else "answer> "
+        return "approve> " if self._approval else "> "
 
     def show(self, message: str) -> None:
         print(visible_text(message), flush=True)
 
-    def _show_prompt(self) -> None:
-        if self._prompts:
-            prompt = self._prompts[0]
-            self.show(f"{prompt.message}\n{prompt.instructions}")
-        self._input.app.invalidate()
-
-    async def ask(
-        self,
-        kind: Interaction,
-        message: str,
-        instructions: str,
-        accepts: Callable[[str], bool],
-    ) -> str:
-        prompt = _Prompt(
-            str(uuid4()),
-            kind,
-            message,
-            instructions,
-            accepts,
-            asyncio.get_running_loop().create_future(),
-        )
-        self._prompts.append(prompt)
-        if len(self._prompts) == 1:
-            self._input.default_buffer.reset()
-            self._show_prompt()
-        try:
-            return await prompt.answer
-        finally:
-            active = self._prompts[0] is prompt
-            self._prompts.remove(prompt)
-            if active:
-                self._input.default_buffer.reset()
-                self._show_prompt()
-                self.changed()
-
-    async def approve(self, message: str) -> bool:
-        answer = await self.ask(
-            "approval", message, "type allow or deny.", lambda text: text in ("allow", "deny")
-        )
-        return answer == "allow"
+    def set_approvals(self, pending: dict[str, dict[str, Any]]) -> None:
+        previous = self._approval
+        current = pending.get(previous["id"]) if previous else None
+        current = current or next(iter(pending.values()), None)
+        if current == previous:
+            return
+        buffer = self._input.default_buffer
+        if previous is None:
+            with set_app(self._input.app):
+                stop_search()
+            self._parked_draft = buffer.document
+        if previous is None or current is None or previous["id"] != current["id"]:
+            buffer.reset()
+        self._approval = current
+        if current is None:
+            self.changed()
+        else:
+            description = current.get("answer_unavailable_reason") or current["instructions"]
+            self.show(f"{current['message']}\n{description}")
+            self._input.app.invalidate()
 
     async def run(self) -> None:
         with patch_stdout():

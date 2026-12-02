@@ -27,7 +27,10 @@ provider-runtime-worker = "provider_runtime.agent_runtime.worker:main"
 [project.optional-dependencies]
 worker = [
     "claude-agent-sdk==0.2.130",
+    "markdown-it-py==4.0.0",
+    "mcp==1.30.0",
     "prompt-toolkit==3.0.53",
+    "uvicorn==0.52.1",
     "wcwidth>=0.9.4,<1",
 ]
 claude-sdk = [
