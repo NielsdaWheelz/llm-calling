@@ -510,6 +510,7 @@ class Worker:
     async def _turn(self, text: str, action: str | None = None) -> None:
         job = self.job
         prior = bool(self.inputs.data.get("occupied"))
+        provider_admitted = False
         try:
             self.terminal.show("working…")
             self.inputs.data["occupied"] = True
@@ -519,6 +520,8 @@ class Worker:
             try:
 
                 def admitted(root: str, item: str = "") -> None:
+                    nonlocal provider_admitted
+                    provider_admitted = True
                     if action:
                         entry = self.inputs.entries[action]
                         if entry["state"] == "claimed" or (
@@ -543,6 +546,7 @@ class Worker:
             if (
                 definitive_refusal
                 and not prior
+                and not provider_admitted
                 and (action is None or self.inputs.entries[action]["state"] == "claimed")
             ):
                 self.inputs.data["occupied"] = False

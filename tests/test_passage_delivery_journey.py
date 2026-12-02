@@ -241,3 +241,20 @@ async def test_initial_peer_preserves_existing_draft(tmp_path):
             {"text": "leave this draft"}
         ]
         assert not provider.effects
+
+
+async def test_initial_peer_fences_retry_after_admitted_capacity_refusal(tmp_path):
+    class CapacityProvider(Provider):
+        async def run(self, text, admitted, action=None):
+            self.effects.append((action, text))
+            admitted("root", "native-user-item")
+            return Outcome("failed", "capacity_refused")
+
+    provider = CapacityProvider()
+    async with asyncio.timeout(4), conversation(tmp_path, provider) as (_, call):
+        request = {"mode": "initial", "brief": "do not repeat this"}
+        assert await call("peer", **request) == {"state": "accepted"}
+        while (await call("review-controls"))["state"] != "idle":
+            await asyncio.sleep(0.01)
+        assert await call("peer", **request) == {"state": "failed", "reason": "initial_not_ready"}
+    assert provider.effects == [(None, "do not repeat this")]
