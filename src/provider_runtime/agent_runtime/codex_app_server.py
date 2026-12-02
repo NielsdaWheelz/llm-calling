@@ -255,6 +255,15 @@ class CodexAppServerResponseError(Exception):
         self.detail = detail
         self.data = data
 
+    def is_unmaterialized_history(self, thread: object) -> bool:
+        return (
+            self.method == "thread/turns/list"
+            and self.code == -32600
+            and self.detail
+            == f"thread {thread} is not materialized yet; "
+            "thread/turns/list is unavailable before first user message"
+        )
+
 
 class CodexConnectionUnavailable(AgentRuntimeError):
     def __init__(self) -> None:
