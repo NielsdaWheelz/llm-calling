@@ -40,13 +40,13 @@ class Provider:
 
 
 @asynccontextmanager
-async def conversation(tmp_path, provider):
+async def conversation(tmp_path, provider, socket_name="worker.sock"):
     with (
         TemporaryDirectory(prefix="delivery-", dir="/tmp") as socket_dir,
         create_pipe_input() as tty,
         create_app_session(input=tty, output=DummyOutput()),
     ):
-        path = Path(socket_dir) / "worker.sock"
+        path = Path(socket_dir) / socket_name
         worker = Worker(tmp_path)
         serving = asyncio.create_task(worker.serve(path, provider))
         try:

@@ -390,6 +390,35 @@ class Worker:
             **({"interaction": interaction["kind"]} if interaction else {}),
         }
 
+    async def _observe_native_start(self, action: str) -> None:
+        entry = self.inputs.entries[action]
+        locate = getattr(self.provider, "delivery_position", None)
+        if (
+            locate is None
+            or not entry.get("start_dispatched")
+            or entry["thread"] != self.provider.thread_id
+            or entry["state"] not in ("claimed", "unknown", "accepted")
+            or entry.get("accepted_item")
+        ):
+            return
+        try:
+            async with asyncio.timeout(0.8):
+                position = await locate(action)
+        except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
+            return
+        if not position or position[0] != action or not position[1]:
+            return
+        if entry["state"] == "claimed":
+            # Keep this accepting action attached to its active result producer.
+            self._record(action, "accepted", root=action, item=position[1])
+        elif entry["state"] == "unknown" or (
+            entry["state"] == "accepted"
+            and entry["actual_root"] == action
+            and not entry.get("accepted_item")
+        ):
+            # Observation after restart cannot produce or attach a result.
+            self.inputs.settle(action, "accepted", root=action, item=position[1])
+
     async def _review_input(self, request: dict[str, Any]) -> dict[str, Any]:
         action, mode = request["action_id"], request["mode"]
         scope = request.get("scope", "")
@@ -453,7 +482,8 @@ class Worker:
                 self._drain_queue()
                 return self.inputs.receipt(entry)
             event = self.review_changed[action] = asyncio.Event()
-            if self.turn is None:
+            starting = self.turn is None
+            if starting:
                 self.finished = asyncio.Event()
                 self.turn = asyncio.create_task(self._turn(text, action))
             else:
@@ -461,8 +491,16 @@ class Worker:
                     self._review_steer(text, action, active_root)
                 )
             try:
-                async with asyncio.timeout(25):
-                    await event.wait()
+                async with asyncio.timeout(2 if scope == "child" else 25):
+                    if starting and getattr(self.provider, "delivery_position", None) is not None:
+                        while not event.is_set():
+                            try:
+                                async with asyncio.timeout(0.25):
+                                    await event.wait()
+                            except TimeoutError:
+                                await self._observe_native_start(action)
+                    else:
+                        await event.wait()
             except TimeoutError:
                 pass
             finally:
@@ -475,6 +513,8 @@ class Worker:
         try:
             self.terminal.show("working…")
             self.inputs.data["occupied"] = True
+            if action and self.provider.connected:
+                self.inputs.entries[action]["start_dispatched"] = True
             self.inputs.save()
             try:
 
@@ -792,6 +832,7 @@ class Worker:
                     elif thread != entry["thread"]:
                         response = {"state": "refused", "reason": "target_changed"}
                     else:
+                        await self._observe_native_start(action)
                         observe_steer = getattr(self.provider, "delivery_position", None)
                         if (
                             entry["state"] == "unknown"
