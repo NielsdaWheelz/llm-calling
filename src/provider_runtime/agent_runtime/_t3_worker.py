@@ -42,10 +42,8 @@ class T3Thread:
         self.thread_id = thread
         self.member = member
         self.projection_lock = asyncio.Lock()
-        self.attachment_provider = provider.title()
-        self.attachment_types: tuple[str, ...] = ()
+        self.provider_name = provider
         self.connected = False
-        self.permits = lambda operation: False
         self.view = ThreadProjection(thread, provider.lower())
         self.automation: T3Automation | None = None
 
@@ -101,9 +99,6 @@ class T3Thread:
             turn["runAttemptId"] == run["activeAttemptId"] and turn["status"] == "running"
             for turn in self.projection["providerTurns"]
         )
-
-    def qualification_settings(self) -> dict[str, object]:
-        return {}
 
     async def capture_settings(self) -> dict[str, Any]:
         options = {row["id"]: row["value"] for row in self.selection.get("options", [])}
@@ -276,8 +271,6 @@ class T3Thread:
 
 
 class T3Worker(Worker):
-    provider: T3Thread  # type: ignore[assignment]  # The native execution hooks are unreachable.
-
     def __init__(
         self,
         results: Path,
@@ -286,16 +279,11 @@ class T3Worker(Worker):
         confirm_destination: Callable[[], Awaitable[bool]],
         updates: AsyncGenerator[dict[str, Any], None],
     ) -> None:
-        super().__init__(
-            results,
-            requested_model=thread.model,
-            qualified_operations=frozenset({"request.answer", "work.stop"}),
-        )
+        super().__init__(results, requested_model=thread.model)
         self.input_account = account
         self.confirm_destination = confirm_destination
         self.updates = updates
         self.mutation_lock = asyncio.Lock()
-        self.approval_tasks: dict[str, asyncio.Task] = {}
         self.controls = T3Actions(self)
         thread.automation = self.controls.automation
 
@@ -319,9 +307,6 @@ class T3Worker(Worker):
             watcher.cancel()
             catalogue.cancel()
             await asyncio.gather(watcher, catalogue, return_exceptions=True)
-            for task in self.approval_tasks.values():
-                task.cancel()
-            await asyncio.gather(*self.approval_tasks.values(), return_exceptions=True)
 
     async def watch_catalogue(self) -> None:
         # Schedules and workflows change independently of the current thread stream.
@@ -355,7 +340,7 @@ class T3Worker(Worker):
                 ):
                     shown.add(row["id"])
                     self.terminal.show(row["visibleText"])
-            self.update_approvals()
+            self.terminal.set_approvals(self.pending())
 
         updates = self.updates
         while not self.closed.is_set():
@@ -376,36 +361,10 @@ class T3Worker(Worker):
                 pass
             finally:
                 self.provider.connected = False
-                self.update_approvals()
+                self.terminal.set_approvals(self.pending())
                 self.terminal.changed()
             await asyncio.sleep(2)
             updates = self.provider.updates()
-
-    def update_approvals(self) -> None:
-        prompts = self.pending()
-        for ident, task in list(self.approval_tasks.items()):
-            if task.done() or ident not in prompts:
-                task.cancel()
-                del self.approval_tasks[ident]
-        for ident, prompt in prompts.items():
-            if ident not in self.approval_tasks:
-                self.approval_tasks[ident] = asyncio.create_task(
-                    self.terminal.ask(
-                        "approval",
-                        prompt["message"],
-                        prompt["instructions"],
-                        prompt["choices"].__contains__,
-                        operation="request.answer",
-                        request_id=prompt["request_id"],
-                        work_id=prompt["work_id"],
-                        choices=prompt["choices"],
-                        prompt_id=ident,
-                        source_available=lambda ident=ident: bool(
-                            (current := self.pending().get(ident))
-                            and not current.get("answer_unavailable_reason")
-                        ),
-                    )
-                )
 
     def pending(self) -> dict[str, dict[str, Any]]:
         if not self.provider.connected:
@@ -459,9 +418,6 @@ class T3Worker(Worker):
             "pending_interactions": pending,
             **({"interaction": "approval"} if pending else {}),
         }
-
-    def _attachment_types(self) -> dict[str, list[str]]:
-        return {}
 
     async def _view_page(self, request: dict[str, Any], account: str) -> dict[str, Any]:
         if "detail" not in request:
@@ -558,7 +514,7 @@ class T3Worker(Worker):
                 or self.closed.is_set()
             ):
                 self._record(action, "refused", reason="target_changed")
-            elif request.keys() & {"attachments", "sealed_input", "task_references"}:
+            elif request.keys() & {"attachments", "sealed_input"}:
                 self._record(action, "refused", reason="input_unavailable")
             elif not await self.confirm_destination():
                 self._record(action, "refused", reason="t3_destination_changed")
@@ -757,6 +713,7 @@ class T3Worker(Worker):
             entry = self.inputs.entries[action]
             entry["t3_decision"] = request["answer"]
             self.inputs.save()
+            self.terminal.set_approvals(self.pending())
             try:
                 await self.provider.rpc.dispatch(
                     {
@@ -938,4 +895,4 @@ async def serve(options: argparse.Namespace) -> None:
             loop = asyncio.get_running_loop()
             for signum in (signal.SIGHUP, signal.SIGTERM):
                 loop.add_signal_handler(signum, worker.closed.set)
-            await worker.serve(options.socket, thread)  # type: ignore[arg-type]
+            await worker.serve(options.socket, thread)

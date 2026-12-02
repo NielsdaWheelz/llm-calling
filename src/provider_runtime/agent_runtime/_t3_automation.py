@@ -180,7 +180,7 @@ class T3Automation:
                 start = next(index + 1 for index, row in enumerate(messages) if row["id"] == cursor)
             except StopIteration:
                 raise SessionMismatch("T3 child transcript position changed") from None
-        provider = self.thread.attachment_provider.lower()
+        provider = self.thread.provider_name
         rows = []
         for message in messages[start : start + 16]:
             content = visible_text(message["text"])

@@ -127,7 +127,7 @@ async def _native_grant(executable: Path, cwd: Path, root: Path) -> bool | None:
 
 def main(arguments: list[str]) -> None:
     from ._retained_conversations import scope
-    from ._worker_qualification import qualification_checker
+    from ._worker_qualification import load_qualification
     from .errors import AgentRuntimeError
 
     parser = argparse.ArgumentParser(description="inspect or grant one native Claude workspace")
@@ -143,9 +143,9 @@ def main(arguments: list[str]) -> None:
         if not account.is_absolute() or scope("Claude", account) != options.expected_account:
             raise ValueError("the native account changed")
         os.environ["CLAUDE_CONFIG_DIR"] = str(account)
-        if options.grant is not None and "workspace.trust" not in qualification_checker(
+        if options.grant is not None and "workspace.trust" not in load_qualification(
             options.executable, "claude", options
-        )(None):
+        ):
             raise ValueError("the account operation is unqualified")
         view = inspect(options.cwd)
     except (OSError, ValueError, RuntimeError, AgentRuntimeError, subprocess.SubprocessError):

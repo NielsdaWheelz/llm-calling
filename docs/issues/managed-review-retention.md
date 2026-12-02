@@ -1,9 +1,0 @@
-# managed review retention qualification
-
-ordinary first-party fable on claude-work xhigh and claude-work2 medium, both with bypass permissions, passed native compact and side question through the public gateway. the view kept the compaction UUID and three usage rows in order. side question preserved the journal and draft. eight pane-only occurrences survived gateway and worker restart. after tmux loss the old pane returned 404, host spool and staging files expired, and the canonical archive reopened the same boundary with an explicit continuity gap. the isolated usb handset reopened the original pane read-only during worker loss.
-
-the signed claude 2.1.334 keyboard showed the exact preserved assistant line after a cold reopen. the shared public reader now follows the kept boundary's logical parent and respects the native preserved segment. the saved citation reopened with the original source and bytes after complete tmux loss, and the same-pane view kept all three usage rows in order. an acknowledged native rewind kept the old citation and rejected the discarded reply. truncating the isolated journal rejected the old citation. account, thread and work mismatches were refused.
-
-the earlier claude-work2 fixture proved the exact kept and removed child scopes across tmux loss with an isolated grant. final ordinary child-scope and assembled handset replay remain open.
-
-all three enrolled codex profiles returned an exact citable answer. they advertised native collaboration modes default and plan. the actual first-party requests carried no update_plan declaration under their installed settings. a private personal opt-in advertised update_plan via the Responses Lite additional_tools item and emitted one exact native plan notification. public status and terminal text matched the accepted turn. managed mode writes and assembled client coverage remain separate qualification.

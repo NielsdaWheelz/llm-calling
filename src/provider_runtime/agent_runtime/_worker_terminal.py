@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from bisect import bisect_right
-from collections.abc import Callable, Coroutine, Sequence
-from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import Any, Literal
-from uuid import uuid4
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import set_app
@@ -24,50 +20,23 @@ from wcwidth import iter_graphemes
 from ._review_items import visible_text
 from ._review_view import ReviewView
 from ._worker_review import ReviewInputs, segment_units
-from ._worker_terminal_focus import ReportFocus, TerminalFocus
-
-type Interaction = Literal["approval", "question"]
-_ANSWER_UNAVAILABLE = "answer not verified for this request on this provider build and profile"
-
-
-@dataclass
-class _Prompt:
-    id: str
-    kind: Interaction
-    enabled: Callable[[], bool]
-    message: str
-    instructions: str
-    accepts: Callable[[str], bool]
-    answer: asyncio.Future[tuple[str, str]]
-    request_id: str
-    work_id: str
-    choices: tuple[str, ...]
-    allows_text: bool
-    note_available: bool | Callable[[], bool]
-    allows_skip: bool
-    selected: str = ""
-
-    @property
-    def allows_note(self) -> bool:
-        return self.note_available() if callable(self.note_available) else self.note_available
 
 
 class WorkerTerminal:
     def __init__(
         self,
         submit: Callable[[str], None],
-        control: Callable[[str], Coroutine[Any, Any, None]],
-        reply: Callable[[str, str, str], Coroutine[Any, Any, None]],
+        control: Callable[[], Coroutine[Any, Any, None]],
+        reply: Callable[[str, str], Coroutine[Any, Any, None]],
     ) -> None:
         self.review_view = ReviewView()
-        self.answers_enabled: Callable[[str], bool] = lambda _: False
-        self._prompts: list[_Prompt] = []
+        self._approval: dict[str, Any] | None = None
         self._editor: ReviewInputs | None = None
         self._caret = 0
         self._draft_positions = [0]
         self._parked_draft: Document | None = None
         self._later = ""
-        typing = Condition(lambda: not self._prompts)
+        typing = Condition(lambda: self._approval is None)
         keys = KeyBindings()
 
         @keys.add("c-r", filter=~typing, eager=True)
@@ -77,56 +46,24 @@ class WorkerTerminal:
 
         @keys.add("c-c", eager=True)
         def _interrupt(event: KeyPressEvent) -> None:
-            if self._prompts:
+            if self._approval is not None:
                 event.current_buffer.reset()
-            event.app.create_background_task(control("interrupt"))
+            event.app.create_background_task(control())
 
         @keys.add("enter", eager=True)
         def _submit(event: KeyPressEvent) -> None:
-            if not self._prompts:
+            prompt = self._approval
+            if prompt is None:
                 submit("direct")
                 return
-            buffer = event.current_buffer
-            text = buffer.text
-            prompt = self._prompts[0]
-            answer = prompt.selected or text
-            if not prompt.enabled():
-                self.show(_ANSWER_UNAVAILABLE)
-                return
-            if not answer or not prompt.accepts(answer):
-                self.show(prompt.instructions)
-                return
-            buffer.reset()
-            event.app.create_background_task(
-                reply(prompt.id, answer, text if prompt.selected else "")
-            )
-
-        @keys.add(
-            "tab",
-            filter=Condition(lambda: bool(self._prompts) and self._prompts[0].allows_note),
-            eager=True,
-        )
-        def _choice_note(event: KeyPressEvent) -> None:
-            prompt = self._prompts[0]
-            buffer = event.current_buffer
-            if not prompt.selected and buffer.text in prompt.choices:
-                prompt.selected = buffer.text
-                buffer.reset()
-                event.app.invalidate()
-
-        @keys.add(
-            "c-g",
-            filter=Condition(lambda: bool(self._prompts) and self._prompts[0].allows_skip),
-            eager=True,
-        )
-        def _skip(event: KeyPressEvent) -> None:
-            if self._prompts[0].enabled():
-                event.app.create_background_task(reply(self._prompts[0].id, "", ""))
-
-        @keys.add("escape", "up", filter=typing, eager=True)
-        @keys.add("s-left", filter=typing, eager=True)
-        def _recall(event: KeyPressEvent) -> None:
-            event.app.create_background_task(control("queue.recall"))
+            answer = event.current_buffer.text
+            if reason := prompt.get("answer_unavailable_reason"):
+                self.show(reason)
+            elif answer not in prompt["choices"]:
+                self.show(prompt["instructions"])
+            else:
+                event.current_buffer.reset()
+                event.app.create_background_task(reply(prompt["id"], answer))
 
         @keys.add("tab", filter=typing, eager=True)
         def _queue(event: KeyPressEvent) -> None:
@@ -192,7 +129,7 @@ class WorkerTerminal:
         self._input.default_buffer.on_cursor_position_changed += self._move_caret
 
     def _move_caret(self, buffer: Buffer) -> None:
-        if not self._prompts and not (self._editor and self._editor.claimed()):
+        if self._approval is None and not (self._editor and self._editor.claimed()):
             self._caret = bisect_right(self._draft_positions, buffer.cursor_position) - 1
 
     def attach(self, editor: ReviewInputs) -> None:
@@ -238,11 +175,8 @@ class WorkerTerminal:
         self._editor.save()
         self.changed()
 
-    def changed(self, *, restored_draft: bool = False) -> None:
-        if restored_draft:
-            self._caret = len(self._units())
-            self._parked_draft = None
-        if self._prompts:
+    def changed(self) -> None:
+        if self._approval is not None:
             return
         if self._later and self._editor and not self._editor.claimed() and not self.draft:
             text, self._later = self._later, ""
@@ -283,137 +217,35 @@ class WorkerTerminal:
     def draft(self) -> bool:
         return bool(self._editor and self._editor.editor["segments"])
 
-    @property
-    def interaction(self) -> Interaction | None:
-        return self._prompts[0].kind if self._prompts else None
-
-    @property
-    def pending_interactions(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "id": prompt.id,
-                "kind": prompt.kind,
-                "message": visible_text(prompt.message),
-                "instructions": visible_text(prompt.instructions),
-                **({"request_id": prompt.request_id} if prompt.request_id else {}),
-                **({"work_id": prompt.work_id} if prompt.work_id else {}),
-                **({"choices": list(prompt.choices)} if prompt.choices else {}),
-                "allows_text": prompt.allows_text,
-                **({"allows_note": True} if prompt.allows_note else {}),
-                **({"allows_skip": True} if prompt.allows_skip else {}),
-                **({} if prompt.enabled() else {"answer_unavailable_reason": _ANSWER_UNAVAILABLE}),
-            }
-            for prompt in self._prompts
-            if not prompt.answer.done()
-        ]
-
-    def answer(self, interaction: str, text: str, note: str = "") -> str:
-        for prompt in self._prompts:
-            if prompt.id == interaction and not prompt.answer.done():
-                if not prompt.enabled():
-                    return "unavailable"
-                if note and text not in prompt.choices:
-                    return "invalid"
-                if note and not prompt.allows_note:
-                    return "unavailable" if callable(prompt.note_available) else "invalid"
-                if not (
-                    (text and prompt.accepts(text))
-                    or (not text and prompt.allows_skip and not note)
-                ):
-                    return "invalid"
-                prompt.answer.set_result((text, note))
-                return "recorded"
-        return "changed"
-
-    def answer_submitted(self, request_id: str) -> None:
-        if self._editor is not None:
-            self._editor.answer_disposition(request_id, "submitted")
-
-    def answer_closed(self, request_id: str) -> None:
-        if self._editor is not None:
-            self._editor.answer_disposition(request_id, "closed")
-
     def _label(self) -> str:
-        if not self._prompts:
-            return "> "
-        if self._prompts[0].selected:
-            return "note> "
-        return "approve> " if self._prompts[0].kind == "approval" else "answer> "
+        return "approve> " if self._approval else "> "
 
     def show(self, message: str) -> None:
         print(visible_text(message), flush=True)
 
-    def _show_prompt(self) -> None:
-        prompt = self._prompts[0]
-        enabled = prompt.enabled()
-        self.show(f"{prompt.message}\n{prompt.instructions if enabled else _ANSWER_UNAVAILABLE}")
-        if enabled and prompt.allows_note:
-            self.show("enter a choice, then tab to add a note")
-        if enabled and prompt.allows_skip:
-            self.show("ctrl-g to leave this question unanswered")
-        self._input.app.invalidate()
-
-    async def ask(
-        self,
-        kind: Interaction,
-        message: str,
-        instructions: str,
-        accepts: Callable[[str], bool],
-        *,
-        operation: str,
-        source_available: Callable[[], bool] | None = None,
-        request_id: str = "",
-        work_id: str = "",
-        choices: Sequence[str] = (),
-        allows_text: bool = False,
-        allows_note: bool | Callable[[], bool] = False,
-        allows_skip: bool = False,
-        prompt_id: str = "",
-    ) -> tuple[str, str]:
-        prompt = _Prompt(
-            prompt_id or str(uuid4()),
-            kind,
-            lambda: (
-                self.answers_enabled(operation) and (source_available is None or source_available())
-            ),
-            message,
-            instructions,
-            accepts,
-            asyncio.get_running_loop().create_future(),
-            request_id,
-            work_id,
-            tuple(choices),
-            allows_text or (kind == "question" and not choices),
-            allows_note,
-            allows_skip,
-        )
+    def set_approvals(self, pending: dict[str, dict[str, Any]]) -> None:
+        previous = self._approval
+        current = pending.get(previous["id"]) if previous else None
+        current = current or next(iter(pending.values()), None)
+        if current == previous:
+            return
         buffer = self._input.default_buffer
-        first = not self._prompts
-        if first:
+        if previous is None:
             with set_app(self._input.app):
                 stop_search()
             self._parked_draft = buffer.document
-        self._prompts.append(prompt)
-        if first:
+        if previous is None or current is None or previous["id"] != current["id"]:
             buffer.reset()
-            self._show_prompt()
-        try:
-            return await prompt.answer
-        finally:
-            active = self._prompts[0] is prompt
-            self._prompts.remove(prompt)
-            if active:
-                buffer.reset()
-                if self._prompts:
-                    self._show_prompt()
-                else:
-                    self.changed()
+        self._approval = current
+        if current is None:
+            self.changed()
+        else:
+            description = current.get("answer_unavailable_reason") or current["instructions"]
+            self.show(f"{current['message']}\n{description}")
+            self._input.app.invalidate()
 
-    async def run(self, report_focus: ReportFocus | None = None) -> None:
-        window = self.review_view.window
-        focus = TerminalFocus(window.lifetime, report_focus) if window and report_focus else None
+    async def run(self) -> None:
         with patch_stdout():
-            async with focus.observe(self._input.app) if focus else nullcontext():
-                self.show("worker ready. enter to send · tab to queue · ctrl-c to interrupt")
-                self.changed()
-                await self._input.prompt_async(default=self._input.default_buffer.document)
+            self.show("worker ready. enter to send · tab to queue · ctrl-c to interrupt")
+            self.changed()
+            await self._input.prompt_async(default=self._input.default_buffer.document)

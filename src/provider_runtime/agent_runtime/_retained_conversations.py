@@ -19,7 +19,6 @@ from uuid import UUID
 
 from ._archive_codec import object_value, string
 from ._codex_archive import conversation
-from ._codex_worker_controls import thread_membership
 from ._worker_qualification import CODEX_ACCOUNT_OPERATIONS, load_qualification
 from .archive import ArchiveError
 from .codex_app_server import (
@@ -29,7 +28,7 @@ from .codex_app_server import (
     CodexAppServerResponseError,
     CodexStdioEndpoint,
 )
-from .errors import AgentRuntimeDefect, AgentRuntimeError
+from .errors import AgentRuntimeDefect, AgentRuntimeError, ProtocolDefect
 
 _PAGE_SIZE = 60
 _MAX_PAGES_PER_MEMBERSHIP = 20
@@ -343,6 +342,38 @@ async def codex_account_action(
     elif not reply and (await current()).get("pinned") is (operation == "thread.pin"):
         return {"state": "applied", "nativeId": thread}
     return {"state": "unknown"}
+
+
+async def thread_membership(
+    client: CodexAppServerClient,
+    thread_id: str,
+    *,
+    archived: bool,
+    current_account: bool = False,
+    sources: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
+    reply = object_value(
+        await client.request(
+            "thread/list",
+            {
+                "includedThreadIds": [thread_id],
+                "modelProviders": [],
+                "archived": archived,
+                "currentAccountOnly": current_account,
+                "limit": 2,
+                **({"sourceKinds": list(sources)} if sources else {}),
+            },
+        )
+    )
+    data = reply.get("data")
+    if not isinstance(data, list) or reply.get("nextCursor") is not None or len(data) > 1:
+        raise ProtocolDefect("Codex did not report exact thread membership")
+    if not data:
+        return None
+    row = object_value(data[0])
+    if row.get("id") != thread_id:
+        raise ProtocolDefect("Codex returned a different thread")
+    return row
 
 
 async def _delete_archived(

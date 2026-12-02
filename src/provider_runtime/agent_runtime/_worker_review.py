@@ -10,10 +10,8 @@ import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from time import time_ns
-from typing import Any, Literal
+from typing import Any
 from uuid import uuid4
-
-from ._input_attachments import ComposedInput, Input, composed_digest
 
 
 def replace_file(path: Path, *parts: bytes) -> None:
@@ -126,13 +124,8 @@ class ReviewInputs:
                 entry.get("start_dispatched") or entry.get("steer_root")
             ):
                 entry.update(state="refused", reason="not_dispatched")
-                entry.pop("attachment_input", None)
             else:
                 entry.update(state="unknown")
-                if entry.get("recalling"):
-                    entry["reason"] = "recall_unconfirmed"
-            if not entry.get("queued") or entry["state"] != "unknown":
-                entry.pop("payload", None)
         if pending and (entry := self.entries.get(pending["id"])):
             self._finish_editor(pending["id"], entry["state"])
         self.save()
@@ -384,134 +377,6 @@ class ReviewInputs:
         self.settle(action, "recorded")
         return self.receipt(entry)
 
-    def answer_disposition(self, request_id: str, state: Literal["submitted", "closed"]) -> None:
-        """Settle only the fields recorded for this native request in this worker epoch."""
-        if not request_id:
-            return
-        changed = False
-        for entry in self.entries.values():
-            if (
-                entry["state"] == "recorded"
-                and entry.get("epoch") == self.epoch
-                and entry.get("native_id") == request_id
-            ):
-                entry["state"] = state
-                changed = True
-        if changed:
-            self.save()
-
-    def bind_attachments(self, action: str, request: dict[str, Any], prompt: ComposedInput) -> None:
-        self.entries[action].update(
-            attachment_input={
-                k: request[k]
-                for k in (
-                    "session_protocol",
-                    "scope",
-                    "action_id",
-                    "epoch",
-                    "thread",
-                    "brief",
-                    "attachments",
-                )
-                if k in request
-            },
-            payload_sha256=composed_digest(prompt),
-        )
-        self.save()
-
-    def admit_queue(self, action: str, text: Input) -> None:
-        order = self.data.get("next_queue", 0) + 1
-        self.data["next_queue"] = order
-        entry = self.entries[action]
-        entry.update(
-            state="queued",
-            queued=True,
-            queue_order=order,
-        )
-        if isinstance(text, str):
-            entry.update(payload=text, payload_sha256=composed_digest(text))
-        if self.pending(action):
-            entry["queued_editor"] = {
-                "revision": self.editor["revision"] + 1,
-                "segments": self.editor["segments"],
-            }
-            if source := self.editor.get("recalledInput"):
-                entry["queued_editor"]["recalledInput"] = source
-        self._finish_editor(action, "queued")
-        self.save()
-
-    def queued(self) -> list[tuple[str, dict[str, Any]]]:
-        pending = (
-            (ident, entry)
-            for ident, entry in self.entries.items()
-            if entry.get("queued")
-            and entry["state"] in ("queued", "claimed", "unknown")
-            and not entry.get("accepted_item")
-        )
-        return sorted(pending, key=lambda item: item[1]["queue_order"])
-
-    def queued_note(self, action: str) -> bool:
-        entry = self.entries[action]
-        # The gateway assigns a home to main messages and private notes.
-        # Main queue admission always also saves the shared editor segments.
-        return bool(entry.get("home") and "queued_editor" not in entry)
-
-    def draft_occupied(self) -> bool:
-        return bool(
-            self.editor["segments"]
-            or self.editor.get("recalledInput")
-            or self.editor.get("pending")
-            or self.editor.get("unknownAction")
-            or self.data.get("ttyLater")
-        )
-
-    def recall(self, action: str, target: str, revision: int, witness: str, *, note: bool) -> bool:
-        """Publish both receipts and the editable input in one save."""
-        entry = self.entries[target]
-        receipt = self.entries[action]
-        receipt.update(state="applied", native_id=witness)
-        entry.pop("recalling", None)
-        if note:
-            receipt["reason"] = "note_kept"
-            self.settle(target, "interrupted", reason="queue_recalled")
-            return False
-        segments = entry.get("queued_editor", {}).get("segments")
-        if segments is None:
-            text = entry.get("payload") or entry.get("attachment_input", {}).get("brief", "")
-            segments = [{"text": text}] if text else []
-        restored = self.editor["revision"] == revision and not self.draft_occupied()
-        if restored:
-            self._restore_draft(target, segments)
-        else:
-            entry["recalled_draft"] = segments
-            receipt["reason"] = "draft_kept"
-        self.settle(target, "interrupted", reason="queue_recalled")
-        return restored
-
-    def restore_recalled(self, action: str, target: str) -> bool:
-        source = self.entries.get(target, {})
-        if "recalled_draft" not in source:
-            self.settle(action, "refused", reason="draft_unavailable")
-            return False
-        if self.draft_occupied():
-            self.settle(action, "refused", reason="draft_occupied")
-            return False
-        self._restore_draft(target, source.pop("recalled_draft"))
-        self.entries[action]["native_id"] = "skid-draft/" + target
-        self.settle(action, "applied")
-        return True
-
-    def _restore_draft(self, action: str, segments: list[dict[str, Any]]) -> None:
-        self.editor.update(revision=self.editor["revision"] + 1, segments=segments)
-        self.editor.pop("recalledInput", None)
-        entry = self.entries[action]
-        if refs := entry.get("thread_references"):
-            self.editor["threadReferences"] = refs
-        else:
-            self.editor.pop("threadReferences", None)
-        if entry.get("home") and (entry.get("task_references") or entry.get("thread_references")):
-            self.editor["recalledInput"] = {"actionId": action}
-
     def settle(
         self,
         action: str,
@@ -520,28 +385,8 @@ class ReviewInputs:
         root: str = "",
         item: str = "",
         reason: str = "",
-        attachments_consumed: bool = False,
     ) -> None:
         entry = self.entries[action]
-        if not entry.get("queued") or state not in ("claimed", "unknown"):
-            entry.pop("payload", None)
-        if state not in ("claimed", "unknown"):
-            if state not in ("accepted", "steered"):
-                entry.pop("attachment_input", None)
-            elif attachments_consumed and entry.pop("attachment_input", None):
-                entry["attachments_consumed"] = True
-            draft = entry.pop("queued_editor", None)
-            if (
-                state == "refused"
-                and draft
-                and self.editor["revision"] == draft["revision"]
-                and not self.editor.get("pending")
-            ):
-                self.editor.update(revision=draft["revision"] + 1, segments=draft["segments"])
-                if refs := entry.get("thread_references"):
-                    self.editor["threadReferences"] = refs
-                if source := draft.get("recalledInput"):
-                    self.editor["recalledInput"] = source
         entry.update(state=state)
         if root:
             entry["actual_root"] = root
@@ -555,17 +400,6 @@ class ReviewInputs:
             entry.pop("reason", None)
         self._finish_editor(action, state)
         self.save()
-
-    def finish_attachments(self, action: str, root: str) -> None:
-        entry = self.entries[action]
-        if (
-            entry["state"] in ("accepted", "steered")
-            and entry.get("actual_root") == root
-            and entry.get("accepted_item")
-            and entry.pop("attachment_input", None)
-        ):
-            entry["attachments_consumed"] = True
-            self.save()
 
     def _finish_editor(self, action: str, state: str) -> None:
         if state == "claimed":
@@ -599,13 +433,6 @@ class ReviewInputs:
             )
             if k in entry
         }
-        if entry.get("queued") and (
-            entry["state"] == "claimed"
-            or entry["state"] == "unknown"
-            and entry.get("native_id")
-            and not entry.get("recalling")
-        ):
-            receipt["state"] = "queued"
         if "request_digest" in entry:
             receipt.update(
                 action_id=entry["action_id"],
