@@ -235,7 +235,7 @@ class Worker:
             self.tty_submission = None
             self.terminal.changed()
 
-    def enter(self, text: str, job: str | None = None) -> str:
+    def enter(self, text: str, job: str | None = None, *, initial: bool = False) -> str:
         if not _valid_brief(text):
             return "invalid_input"
         if (
@@ -253,13 +253,13 @@ class Worker:
         if self.controls:
             return "busy"
         if self.turn is not None:
-            if job is not None or not self.provider.can_steer:
+            if initial or job is not None or not self.provider.can_steer:
                 return "busy"
             self.controls["steer"] = asyncio.create_task(
                 self._control("steer", lambda: self.provider.steer(text, str(uuid4())))
             )
             return "accepted"
-        if self.provider.busy():
+        if self.provider.busy() or initial and self.inputs.data.get("occupied"):
             return "busy"
         self.job = job
         self.finished = asyncio.Event()
@@ -929,19 +929,22 @@ class Worker:
                             "reason": "busy" if state == "dialog" else state,
                         }
                     )
-                case {"op": "peer", "brief": str(brief)} if request.keys() == {
-                    "op",
-                    "brief",
-                } and _valid_brief(brief):
-                    state = "draft" if self.terminal.draft else self.enter(brief)
-                    response = (
-                        {"state": "accepted"}
-                        if state == "accepted"
-                        else {
-                            "state": "failed",
-                            "reason": state if state in ("draft", "dialog") else "unknown",
-                        }
-                    )
+                case {"op": "peer", "brief": str(brief)} if _valid_brief(brief) and (
+                    request.keys() == {"op", "brief"}
+                    or request.keys() == {"op", "brief", "mode"}
+                    and request["mode"] == "initial"
+                ):
+                    initial = request.get("mode") == "initial"
+                    state = "draft" if self.terminal.draft else self.enter(brief, initial=initial)
+                    if state == "accepted":
+                        response = {"state": "accepted"}
+                    else:
+                        reason = (
+                            state
+                            if state in ("draft", "dialog")
+                            else ("initial_not_ready" if initial else "unknown")
+                        )
+                        response = {"state": "failed", "reason": reason}
                 case {"op": "wait", "job_id": str(job)} if request.keys() == {
                     "op",
                     "job_id",

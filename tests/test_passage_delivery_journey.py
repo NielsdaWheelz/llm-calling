@@ -185,3 +185,59 @@ def test_queued_deliveries_keep_acceptance_order_on_restart(tmp_path):
         inputs.queue(action, action)
     reopened = ReviewInputs(path, "thread", lambda: None)
     assert tuple(action for action, _ in reopened.queued()) == actions
+
+
+async def test_initial_peer_uses_idle_admission_and_never_enters_twice(tmp_path):
+    class SteeringProvider(Provider):
+        can_steer = True
+
+        def __init__(self):
+            super().__init__()
+            self.steers = []
+            self.external_turn = True
+
+        def busy(self):
+            return self.external_turn
+
+        async def steer(self, text, action):
+            self.steers.append(text)
+            return self.root_id, "peer-item"
+
+    provider = SteeringProvider()
+    denied = {"state": "failed", "reason": "initial_not_ready"}
+    async with asyncio.timeout(4), conversation(tmp_path, provider) as (_, call):
+        same = {"mode": "initial", "brief": "start once"}
+        assert await call("peer", **same) == denied
+        assert not provider.effects
+
+        provider.external_turn = False
+        assert await call("peer", **same) == {"state": "accepted"}
+        assert await call("peer", **same) == denied
+        assert await call("peer", brief="normal peer still steers") == {"state": "accepted"}
+        while not provider.steers:
+            await asyncio.sleep(0.01)
+        provider.release.set()
+
+        while (await call("review-controls"))["state"] != "idle":
+            await asyncio.sleep(0.01)
+        assert await call("peer", **same) == denied
+
+    async with conversation(tmp_path, provider) as (_, call):
+        assert await call("peer", **same) == denied
+    assert provider.effects == [(None, "start once")]
+    assert provider.steers == ["normal peer still steers"]
+
+
+async def test_initial_peer_preserves_existing_draft(tmp_path):
+    provider = Provider()
+    async with asyncio.timeout(4), conversation(tmp_path, provider) as (tty, call):
+        tty.send_text("leave this draft")
+        while not (await call("review-controls"))["draft"]:
+            await asyncio.sleep(0.01)
+        refusal = {"state": "failed", "reason": "draft"}
+        assert await call("peer", mode="initial", brief="start once") == refusal
+        assert await call("peer", brief="ordinary peer") == refusal
+        assert (await call("review-controls"))["editor"]["segments"] == [
+            {"text": "leave this draft"}
+        ]
+        assert not provider.effects
