@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from claude_agent_sdk import SessionMessage
 
 
+from .auth import LAUNCH_ENVIRONMENT
+
+
 class ClaudeControlError(Exception):
     def __init__(
         self,
@@ -53,8 +56,6 @@ def history_available() -> bool:
 async def _command(
     executable: str, *arguments: str, mutating: bool = False, cwd: Path | None = None
 ) -> bytes:
-    from .worker import LAUNCH_ENVIRONMENT
-
     try:
         child = await asyncio.create_subprocess_exec(
             executable,
