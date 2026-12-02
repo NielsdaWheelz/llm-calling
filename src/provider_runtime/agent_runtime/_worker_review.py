@@ -265,7 +265,11 @@ class ReviewInputs:
 
     def queued(self) -> list[tuple[str, dict[str, Any]]]:
         return sorted(
-            ((action, entry) for action, entry in self.entries.items() if entry["state"] == "queued"),
+            (
+                (action, entry)
+                for action, entry in self.entries.items()
+                if entry["state"] == "queued"
+            ),
             key=lambda value: value[1]["queue_order"],
         )
 
