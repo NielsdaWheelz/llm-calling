@@ -56,6 +56,21 @@ def freeze_native_json_object(
         ) from None
 
 
+LAUNCH_ENVIRONMENT = (
+    "SKID_MANAGED_EXECUTION",
+    "SKID_MANAGED_SOCKET",
+    "SKID_MANAGED_RESULTS",
+    "SKID_MANAGED_PROVIDER",
+    "SKID_MANAGED_PROFILE",
+    "SKID_MANAGED_INPUT_KEY_FILE",
+    "SKID_RESUME_THREAD",
+    "SKID_CHECKPOINT_DEADLINE_MS",
+    "SKID_RESTORE_ARCHIVE",
+    "SKID_RETAINED_ACCOUNT",
+    "SKID_LAUNCH_ID",
+)
+
+
 _CREDENTIAL_ENVIRONMENT: dict[Backend, tuple[str, ...]] = {
     "codex": ("OPENAI_API_KEY",),
     "claude": (

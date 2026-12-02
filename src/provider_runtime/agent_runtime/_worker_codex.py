@@ -40,6 +40,7 @@ from ._input_history import InputBindings, TimedInput, native_input_text
 from ._limits import _MAX_MESSAGE_BYTES
 from ._review_items import block, codex_file_change, display_json, tool_content, visible_text
 from ._worker_terminal import WorkerTerminal
+from .auth import LAUNCH_ENVIRONMENT
 from .codex_app_server import (
     CodexAppServerClient,
     CodexAppServerConfig,
@@ -62,7 +63,7 @@ from .errors import (
     SessionMismatch,
     UnsupportedCapability,
 )
-from .worker import LAUNCH_ENVIRONMENT, Attention, Outcome
+from .worker import Attention, Outcome
 
 
 @dataclass

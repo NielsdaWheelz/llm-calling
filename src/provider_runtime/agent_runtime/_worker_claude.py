@@ -43,6 +43,7 @@ from ._worker_qualification import (
     enrolled_claude_inference_route,
 )
 from ._worker_terminal import WorkerTerminal
+from .auth import LAUNCH_ENVIRONMENT
 from .claude_sdk import ClaudePermissionRequests, ClaudeSdkAdapter, session_client
 from .errors import (
     InvalidAgentRequest,
@@ -52,7 +53,7 @@ from .errors import (
     SessionMismatch,
     UnsupportedCapability,
 )
-from .worker import LAUNCH_ENVIRONMENT, Attention, Outcome
+from .worker import Attention, Outcome
 
 _STEER_CUSTODY_SECONDS = 90.0
 # Suppress native model traffic before the worker owns input.
