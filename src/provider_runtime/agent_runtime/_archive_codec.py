@@ -302,8 +302,14 @@ def memory_attributes(tool: str, arguments: object, result: object) -> dict[str,
                 references.append(direct)
             else:
                 omitted += 1
-        for key in ("references", "records", "parts", "results", "matches", "notes", "nodes"):
-            items = value.get(key)
+        reference_lists = [
+            value.get(key)
+            for key in ("references", "records", "parts", "results", "matches", "notes", "nodes")
+        ]
+        window = value.get("window")
+        if tool in ("memory_open", "memory.open") and isinstance(window, dict):
+            reference_lists.append(window.get("records"))
+        for items in reference_lists:
             if not isinstance(items, list):
                 continue
             for item in items:
@@ -359,11 +365,17 @@ def closed_reference(value: dict[str, object]) -> dict[str, object] | None:
             return {"kind": "record", "store": store, "id": identifier}
     start, count = value.get("start"), value.get("count")
     if kind in ("range", None) and type(start) is int and type(count) is int:
+        generation = value.get("generation", 1)
         if (
-            0 <= start < 2**63
+            type(generation) is int
+            and generation in (1, 2)
+            and 0 <= start < 2**63
             and 0 < count <= 2**63 - start
             and count & (count - 1) == 0
             and start % count == 0
         ):
-            return {"kind": "range", "start": start, "count": count}
+            reference: dict[str, object] = {"kind": "range", "start": start, "count": count}
+            if generation == 2:
+                reference["generation"] = generation
+            return reference
     return None
