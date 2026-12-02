@@ -1,0 +1,7 @@
+# original pane review qualification
+
+the landed gateway opens a read-only window for the host-verified original pane after worker exit. the committed gateway rehearsal verified exact scope, a preserved shell draft, paging and byte-verified citations over a 2 mib row, forged scope refusal and the pending-cut fence. the earlier mac terminal and paired android passed the offline transition against a synthetic gateway.
+
+the native rewind crash fixture killed the worker after its journal cut and before view publication. both public reads refused while the old disk window was fenced. a resumed worker refuses a pending cut before connecting to claude. only the correlated native reply can settle the original request, and the worker waits for the journal cut before publishing the resulting view. a separate same-target native rewind kept the original receipt unknown and the original pane's public page and seek at 503. a live mac fixture applied an exact claude-work rewind and kept the surviving child under the same scope after reopening its original tmux pane. the discarded scope was refused.
+
+the combined reader at 78f7b26 also recovered the exact historical child scope and answer after full tmux loss from the native workflow result, stored run and recorded task notification. the removed scope stayed refused. an archive without the exact task-run binding can still supply its retained child's answer by native id, with an explicit gap for the earlier scope. repeat the comparisons on the final ordinary profiles and assembled physical clients.

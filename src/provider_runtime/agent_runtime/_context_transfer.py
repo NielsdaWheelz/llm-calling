@@ -44,7 +44,7 @@ def valid_context_request(request: dict[str, Any]) -> bool:
 def load_context(results: Path, request: dict[str, Any], socket_name: str) -> str:
     reference = request["sealed_input"]
     aside = reference["asideId"]
-    key = hashlib.sha256(f"review aside {aside}".encode()).digest()[:16]
+    key = hashlib.sha256(f"skid.agent-session/2\x00{aside}".encode()).digest()[:16]
     if base64.urlsafe_b64encode(key).decode().rstrip("=") != socket_name:
         raise ValueError("sealed input belongs to another aside")
     manifest = reference["manifest"]

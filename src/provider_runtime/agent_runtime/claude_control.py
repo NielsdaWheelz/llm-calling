@@ -36,6 +36,7 @@ class ClaudeSession:
     pid: int | None
     job_id: str | None
     state: str
+    cwd: str | None = None
 
 
 @dataclass(slots=True)
@@ -49,7 +50,11 @@ def history_available() -> bool:
     return importlib.util.find_spec("claude_agent_sdk") is not None
 
 
-async def _command(executable: str, *arguments: str, mutating: bool = False) -> bytes:
+async def _command(
+    executable: str, *arguments: str, mutating: bool = False, cwd: Path | None = None
+) -> bytes:
+    from .worker import LAUNCH_ENVIRONMENT
+
     try:
         child = await asyncio.create_subprocess_exec(
             executable,
@@ -57,13 +62,19 @@ async def _command(executable: str, *arguments: str, mutating: bool = False) -> 
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            env={**os.environ, "LC_ALL": "C"},
+            env={
+                **{
+                    key: value for key, value in os.environ.items() if key not in LAUNCH_ENVIRONMENT
+                },
+                "LC_ALL": "C",
+            },
+            cwd=cwd,
         )
     except OSError:
         raise ClaudeControlError("unavailable") from None
     try:
         assert child.stdout is not None
-        async with asyncio.timeout(5 if mutating else 0.75):
+        async with asyncio.timeout(5 if mutating or cwd is not None else 0.75):
             try:
                 output = await child.stdout.readexactly(65537)
             except asyncio.IncompleteReadError as error:
@@ -83,8 +94,10 @@ async def _command(executable: str, *arguments: str, mutating: bool = False) -> 
             await child.wait()
 
 
-async def list_sessions() -> tuple[ClaudeSession, ...]:
-    output = await _command("claude", "agents", "--json", "--all")
+async def list_sessions(
+    executable: str = "claude", *, cwd: Path | None = None
+) -> tuple[ClaudeSession, ...]:
+    output = await _command(executable, "agents", "--json", "--all", cwd=cwd)
     try:
         rows = json.loads(output)
         if not isinstance(rows, list):
@@ -120,7 +133,17 @@ async def list_sessions() -> tuple[ClaudeSession, ...]:
             state = native_state or {"busy": "working", "waiting": "blocked", "idle": "idle"}.get(
                 live_status or "", "unknown"
             )
-            result.append(ClaudeSession(row["kind"], session_id, pid, job_id, state))
+            directory = row.get("cwd")
+            result.append(
+                ClaudeSession(
+                    row["kind"],
+                    session_id,
+                    pid,
+                    job_id,
+                    state,
+                    directory if isinstance(directory, str) else None,
+                )
+            )
         return tuple(result)
     except (ValueError, TypeError, UnicodeError):
         raise ClaudeControlError("unavailable") from None

@@ -28,8 +28,25 @@ class InvalidAgentRequest(AgentRuntimeError):
 
 
 class UnsupportedCapability(AgentRuntimeError):
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, reason: str = "control_unavailable") -> None:
         super().__init__(message, code="unsupported_capability")
+        self.reason = reason
+
+
+class RecallNotSent(AgentRuntimeError):
+    def __init__(self) -> None:
+        super().__init__("queue withdrawal did not reach the provider", code="recall_not_sent")
+
+
+class IncompleteNativeAction(AgentRuntimeError):
+    """Native reported exactly which parts of a reviewed action took effect."""
+
+    def __init__(self, native_id: str, *, partial: bool) -> None:
+        self.native_id = native_id
+        super().__init__(
+            "See the native report for each reviewed item",
+            code="native_action_partial" if partial else "native_action_incomplete",
+        )
 
 
 class CredentialUnavailable(AgentRuntimeError):
@@ -40,6 +57,13 @@ class CredentialUnavailable(AgentRuntimeError):
 class CredentialRejected(AgentRuntimeError):
     def __init__(self, message: str) -> None:
         super().__init__(message, code="credential_rejected")
+
+
+class LaunchRefused(AgentRuntimeError):
+    """Native conversation admission and mutation have not occurred."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason, code=reason)
 
 
 class ExecutableUnavailable(AgentRuntimeError):
