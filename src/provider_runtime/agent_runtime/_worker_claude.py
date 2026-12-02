@@ -22,6 +22,8 @@ from .claude_sdk import ClaudeSdkAdapter
 from .errors import ProtocolDefect, SdkUnavailable
 from .worker import LAUNCH_ENVIRONMENT, Outcome
 
+_STEER_CUSTODY_SECONDS = 90.0
+
 
 @dataclass
 class _Root:
@@ -39,6 +41,7 @@ class _Steer:
     action: str
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     ended: bool = False
+    result: dict[str, Any] | None = None
 
 
 class ClaudeWorker:
@@ -203,22 +206,31 @@ class ClaudeWorker:
             return None
         steering = self.steering = _Steer(action)
         try:
-            await self._send(action, text)
-            while self.connected:
-                await steering.changed.wait()
-                steering.changed.clear()
-                # The SDK can replay an action before the journal append is visible.
-                for _ in range(4):
-                    position = await self.delivery_position(action)
-                    if position:
-                        if position[0] == original.id:
-                            original.steered.add(action)
-                            self.unowned.discard(action)
-                        return position
-                    await asyncio.sleep(0.05)
-                if steering.ended:
-                    break
+            async with asyncio.timeout(_STEER_CUSTODY_SECONDS):
+                await self._send(action, text)
+                while self.connected:
+                    await steering.changed.wait()
+                    steering.changed.clear()
+                    # Replayed input can precede its canonical journal append.
+                    for _ in range(4):
+                        position = await self.delivery_position(action)
+                        if position:
+                            if position[0] == original.id:
+                                original.steered.add(action)
+                                self.unowned.discard(action)
+                                if steering.result is not None and not original.result.done():
+                                    outcome = self._for_root(original, steering.result)
+                                    if outcome is not None:
+                                        original.result.set_result(outcome)
+                            return position
+                        await asyncio.sleep(0.05)
+                    if steering.ended:
+                        break
             raise ProtocolDefect("Claude did not prove the delivered user item")
+        except (TimeoutError, ProtocolDefect, SdkUnavailable):
+            # No new input may overtake a native command of unknown disposition.
+            self.connected = False
+            raise
         finally:
             self.steering = None
 
@@ -313,6 +325,8 @@ class ClaudeWorker:
                         or state in ("completed", "cancelled", "discarded", "refused")
                         or kind == "result"
                     )
+                    if kind == "result":
+                        steering.result = message
                     steering.changed.set()
             if root is None or root.result.done():
                 continue

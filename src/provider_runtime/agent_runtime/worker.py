@@ -285,6 +285,8 @@ class Worker:
                 self.terminal.show("steer refused · the turn ended")
         except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
             self.terminal.show("provider control unconfirmed")
+            if not self.provider.connected:
+                self.closed.set()
         finally:
             del self.controls[name]
             self._drain_queue()
@@ -349,6 +351,8 @@ class Worker:
                 )
         except (AgentRuntimeError, AgentRuntimeDefect, OSError, TimeoutError):
             self._record(action, "unknown")
+            if not self.provider.connected:
+                self.closed.set()
         finally:
             self.controls.pop("steer")
             self._drain_queue()

@@ -7,13 +7,16 @@ from uuid import uuid4
 
 import pytest
 
+from provider_runtime.agent_runtime import _worker_claude
 from provider_runtime.agent_runtime._claude_history import ClaudeHistory
 from provider_runtime.agent_runtime._worker_claude import ClaudeWorker
 from tests.test_passage_delivery_journey import conversation
 
 
-@pytest.mark.parametrize("next_root", [False, True])
-async def test_steer_receives_the_actual_native_occurrence(tmp_path, next_root):
+@pytest.mark.parametrize("disposition", ["same_root", "next_root", "pending_result", "silent"])
+async def test_steer_receives_the_actual_native_occurrence(tmp_path, monkeypatch, disposition):
+    next_root = disposition == "next_root"
+    monkeypatch.setattr(_worker_claude, "_STEER_CUSTODY_SECONDS", 0.1, raising=False)
     thread, initial, action = (str(uuid4()) for _ in range(3))
     journal = tmp_path / "native.jsonl"
     sent = []
@@ -32,6 +35,8 @@ async def test_steer_receives_the_actual_native_occurrence(tmp_path, next_root):
             async for item in stream:
                 identity = item["uuid"]
                 sent.append(identity)
+                if identity == action and disposition == "silent":
+                    return
                 if identity == initial or next_root:
                     if identity == action:
                         await events.put(
@@ -75,6 +80,17 @@ async def test_steer_receives_the_actual_native_occurrence(tmp_path, next_root):
                             },
                         }
                     )
+                if identity == action and disposition == "pending_result":
+                    await events.put(
+                        {
+                            "type": "result",
+                            "session_id": thread,
+                            "user_message_uuids": [action],
+                            "subtype": "success",
+                            "result": "done",
+                        }
+                    )
+                    return
                 await events.put(
                     {
                         "type": "command_lifecycle",
@@ -108,6 +124,11 @@ async def test_steer_receives_the_actual_native_occurrence(tmp_path, next_root):
                 action_id=action, mode="direct", brief=brief, observed_root=initial, **shared
             )
             actual = await call("review-input", **args)
+            if disposition == "silent":
+                assert actual["state"] == "unknown"
+                assert not provider.connected
+                assert sent == [initial, action]
+                return
             want = {
                 "state": "steered",
                 "actual_root": action if next_root else initial,
@@ -119,6 +140,9 @@ async def test_steer_receives_the_actual_native_occurrence(tmp_path, next_root):
             assert await call("review-input", **args) == want
             assert await call("review-receipt", action_id=action, thread=thread) == want
             assert sent == [initial, action]
+            if disposition == "pending_result":
+                while (await call("review-controls"))["state"] != "idle":
+                    await asyncio.sleep(0.01)
         state = tmp_path / "managed-worker.sock.json"
         worker = json.loads(state.read_text())
         entry = worker["entries"][action]
