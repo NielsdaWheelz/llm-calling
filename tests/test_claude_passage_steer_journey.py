@@ -80,6 +80,9 @@ async def test_steer_receives_the_actual_native_occurrence(tmp_path, monkeypatch
                             },
                         }
                     )
+                if identity == action and next_root:
+                    await events.put({"type": "user", "session_id": thread, "uuid": identity})
+                    return
                 if identity == action and disposition == "pending_result":
                     await events.put(
                         {
@@ -140,6 +143,19 @@ async def test_steer_receives_the_actual_native_occurrence(tmp_path, monkeypatch
             assert await call("review-input", **args) == want
             assert await call("review-receipt", action_id=action, thread=thread) == want
             assert sent == [initial, action]
+            if next_root:
+                assert provider.busy()
+                await events.put(
+                    {
+                        "type": "result",
+                        "session_id": thread,
+                        "user_message_uuids": [action],
+                        "subtype": "success",
+                        "result": "done",
+                    }
+                )
+                while provider.busy():
+                    await asyncio.sleep(0.01)
             if disposition == "pending_result":
                 while (await call("review-controls"))["state"] != "idle":
                     await asyncio.sleep(0.01)

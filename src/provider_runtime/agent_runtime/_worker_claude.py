@@ -222,6 +222,8 @@ class ClaudeWorker:
                                     outcome = self._for_root(original, steering.result)
                                     if outcome is not None:
                                         original.result.set_result(outcome)
+                            elif not steering.ended:
+                                self.unowned.add(action)
                             return position
                         await asyncio.sleep(0.05)
                     if steering.ended:
@@ -307,12 +309,16 @@ class ClaudeWorker:
                 if kind in ("stream_event", "assistant", "user", "result"):
                     self.synthetic = kind != "result"
                 continue
-            if (
-                (steering := self.steering)
-                and message.get("session_id") == self.thread_id
+            local = (
+                message.get("session_id") == self.thread_id
                 and message.get("parent_tool_use_id") is None
-            ):
-                echoes = message.get("user_message_uuids") or [message.get("user_message_uuid")]
+            )
+            echoes = message.get("user_message_uuids") or [message.get("user_message_uuid")]
+            if local and kind == "result" and isinstance(echoes, list):
+                self.unowned.difference_update(
+                    identity for identity in echoes if isinstance(identity, str)
+                )
+            if (steering := self.steering) and local:
                 if (
                     command == steering.action
                     or kind == "user"
