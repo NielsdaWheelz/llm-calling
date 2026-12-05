@@ -10,8 +10,9 @@ close by the time that hook fires. three specimens predate recording the hook's
 first, the answer becomes `unknown` and the result is lost. it never produces a
 wrong `completed`.
 
-**out of scope.** background continuation, system messages inside the execution,
-and step kinds other than input, planner and run_command answer `unknown`.
+**out of scope.** these answer `unknown`: background continuation, system
+messages inside the execution, a human refusal of a native permission, tools other
+than `run_command` and `read_file`, and several calls in one response.
 
 **resolved when.** the first gateway assignment reconciles right after its recorded
 `Stop` and returns `completed` with a byte-identical, sealed and reopened final.

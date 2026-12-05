@@ -451,14 +451,28 @@ native execution; `data.3` names its terminal step and `data.1` is 4 on a normal
 close and 2 when cancelled. these numbers are observations, not a published
 contract. a divergent copy or an unexpected shape is `unsupported`.
 
-`completed` requires all of: step 0 is the brief, and the archive reads it as the
-owner request with the same bytes; exactly one execution, holding every step and
-closed at the last step; only input, planner and generic run_command steps inside
-it; a close with `fullyIdle` and `NO_TOOL_CALL` whose input digest names the
-execution's last user input; an idle, caught-up transcript exactly as long as the
-database; and an archive assistant text at the terminal step equal to the native
-answer. a system message inside the execution, such as a background completion,
-or any other step kind is `unknown`. a stock send-immediately correction
+`completed` requires all of:
+- the conversation is top level: no parent, depth zero, default source.
+- step 0 is the brief. for an ordinary conversation the archive also reads it as
+  the owner request with the same bytes. capture withholds a named primary agent's
+  request, so there step 0 must be a withheld step and the two native copies are
+  the proof.
+- exactly one execution, holding every step and closed at the last step.
+- between root and final, only send-immediately input, or a planner naming exactly
+  one call (`step_payload.20.7.2`) to `run_command` or `read_file`, followed by its
+  generic (`132`) result. that result is either done (status 3, no background task)
+  or denied by a pre-tool hook (status 7, both `error_details` copies beginning
+  `tool call denied by pre-tool hook`).
+- a close with `fullyIdle` and `NO_TOOL_CALL` whose input digest names the
+  execution's last user input.
+- an idle, caught-up transcript exactly as long as the database.
+- a final planner with no tool call, whose archive assistant text equals the
+  native answer.
+
+a hook denial is host policy. a human refusal of a native permission was never
+observed, so it matches neither outcome and is `unknown`. so are other tools,
+several calls in one response, system messages such as a background completion,
+and background tasks. a stock send-immediately correction
 joins the execution and is reported as steering. a queued or later human turn, a
 background completion or any second execution is `unknown`. a close read after
 newer input is therefore `unknown`; the caller must reconcile promptly after the

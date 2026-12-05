@@ -91,6 +91,9 @@ class Source:
     count: int
     idle: bool
     ordinary: bool
+    # Unparented, undelegated and from the default source. A top-level conversation
+    # may still run a named primary agent, which ordinary capture withholds.
+    top_level: bool
 
 
 def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
@@ -159,11 +162,13 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
                     relation="child" if parent else None,
                     parent_native_id=parent,
                 )
+                top_level = not parent and depth == 0 and plain == 1
                 result[key] = Source(
                     item,
                     count,
                     status == "CASCADE_RUN_STATUS_IDLE" and not busy,
-                    not parent and depth == 0 and plain == 1 and unnamed == 1,
+                    top_level and unnamed == 1,
+                    top_level,
                 )
                 if len(result) > MAX_ARCHIVE_EVENTS:
                     raise ArchiveError("event_too_large")

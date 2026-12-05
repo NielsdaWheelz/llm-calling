@@ -50,10 +50,14 @@ type AssignmentReason = Literal[
 
 _USER_INPUT = 14
 _PLANNER_RESPONSE = 15
-# Stage0 qualified only these kinds inside an execution: input, planner and the generic
-# run_command step. A system message (101) can carry a background completion into the
-# execution, and other tool families are unobserved.
-_QUALIFIED_KINDS = frozenset((_USER_INPUT, _PLANNER_RESPONSE, 132))
+_GENERIC = 132  # the result step of any native tool call
+# Tools whose call and result were observed on the pin. A planner names its one call at
+# step_payload.20.7.2; the next generic step is its result. Other tools, several calls in
+# one response, system messages (101) and background tasks remain unqualified.
+_QUALIFIED_TOOLS = frozenset(("run_command", "read_file"))
+# A pre-tool hook denial is host policy, not a human answer. A human refusal was never
+# observed, so it cannot match and stays unqualified.
+_HOOK_DENIAL = b"tool call denied by pre-tool hook"
 _CLOSED = 4  # every sampled normal close
 _CANCELLED = 2  # the sampled ctrl-c close
 _FINAL_CHUNK_BYTES = 32768
@@ -91,6 +95,9 @@ class _Step:
     kind: int
     execution: str
     content: bytes | None  # exact user input or visible answer, otherwise None
+    # planner: its one tool name, "" for no call, None otherwise.
+    # generic: "done" or "hook_denied" when observed, otherwise None.
+    detail: str | None
 
 
 def _fields(data: object) -> dict[int, list[int | bytes]]:
@@ -173,12 +180,17 @@ def _snapshot(
             ]:
                 raise ArchiveError("source_conflict")
             rows = db.execute(
-                "SELECT idx, step_type, step_format, metadata, step_payload FROM steps ORDER BY idx"
+                "SELECT idx, step_type, step_format, status, metadata, step_payload,"
+                " error_details, task_details FROM steps ORDER BY idx"
             )
-            for index, kind, form, metadata, payload in rows:
+            for index, kind, form, status, metadata, payload, error, task in rows:
                 if index != len(steps) or type(kind) is not int or type(form) is not int:
                     raise ArchiveError("source_conflict")
-                if not isinstance(metadata, bytes) or not isinstance(payload, bytes | None):
+                if (
+                    type(status) is not int
+                    or not isinstance(metadata, bytes)
+                    or not all(isinstance(v, bytes | None) for v in (payload, error, task))
+                ):
                     raise ArchiveError("unsupported")
                 if len(steps) >= codec.MAX_ARCHIVE_EVENTS:
                     raise ArchiveError("event_too_large")
@@ -190,14 +202,33 @@ def _snapshot(
                         raise ArchiveError("unsupported")
                     if content != _field(payload, 19, 3, 1):
                         raise ArchiveError("unsupported")
-                elif kind == _PLANNER_RESPONSE and form == 0:
+                detail = None
+                if kind == _PLANNER_RESPONSE and form == 0:
                     answer = _field(payload, 20, 1)
                     if isinstance(answer, bytes) and answer == _field(payload, 20, 8):
                         content = answer
-                steps.append(_Step(index, kind, _execution(_field(metadata, 12)), content))
-                digest.update(json.dumps([index, kind, form]).encode())
-                digest.update(hashlib.sha256(metadata).digest())
-                digest.update(hashlib.sha256(payload or b"").digest())
+                    response = _field(payload, 20)
+                    calls = _fields(response).get(7, []) if isinstance(response, bytes) else []
+                    name = _field(calls[0], 2) if len(calls) == 1 else None
+                    if not calls:
+                        detail = ""
+                    elif isinstance(name, bytes) and name.isascii():
+                        detail = name.decode("ascii")
+                elif kind == _GENERIC and form == 0 and not task:
+                    reason = _field(error, 2) if error else None
+                    if status == 3 and not error:
+                        detail = "done"
+                    elif (
+                        status == 7
+                        and isinstance(reason, bytes)
+                        and reason == _field(error, 3)
+                        and reason.startswith(_HOOK_DENIAL)
+                    ):
+                        detail = "hook_denied"
+                steps.append(_Step(index, kind, _execution(_field(metadata, 12)), content, detail))
+                digest.update(json.dumps([index, kind, form, status]).encode())
+                for blob in (metadata, payload, error, task):
+                    digest.update(hashlib.sha256(blob or b"").digest())
             for index, data in db.execute("SELECT idx, data FROM executor_metadata ORDER BY idx"):
                 state, terminal = _field(data, 1), _field(data, 3)
                 if index != len(executions) or type(state) is not int or type(terminal) is not int:
@@ -230,9 +261,30 @@ def _says(event: ArchiveEvent, role: str, content: bytes) -> bool:
     return event.role == role and event.kind == "text" and event.text.encode() == content
 
 
+def _observed_tools(steps: tuple[_Step, ...], terminal: int) -> bool:
+    """Between root and final, only steering input or one qualified call and its result."""
+    index = 1
+    while index < terminal:
+        step = steps[index]
+        if step.kind == _USER_INPUT:
+            index += 1
+        elif (
+            step.kind == _PLANNER_RESPONSE
+            and step.detail in _QUALIFIED_TOOLS
+            and index + 1 < terminal
+            and steps[index + 1].kind == _GENERIC
+            and steps[index + 1].detail in ("done", "hook_denied")
+        ):
+            index += 2
+        else:
+            return False
+    return True
+
+
 def _judge(
     home: ArchiveHome,
     conversation_id: str,
+    source: codec.Source,
     steps: tuple[_Step, ...],
     executions: tuple[tuple[int, int, str], ...],
     brief_sha256: str,
@@ -242,7 +294,8 @@ def _judge(
         return AgyAssignment("pending", "no_root_yet", None, None, (), None)
     first = steps[0]
     if (
-        first.kind != _USER_INPUT
+        not source.top_level
+        or first.kind != _USER_INPUT
         or hashlib.sha256(first.content or b"").hexdigest() != brief_sha256
     ):
         return AgyAssignment("unknown", "root_mismatch", None, None, (), None)
@@ -250,7 +303,11 @@ def _judge(
     if not events:
         return AgyAssignment("pending", "no_root_yet", None, None, (), None)
     assert first.content is not None
-    if not _says(events[0], "owner", first.content):
+    # Both native copies already equal the brief. An ordinary transcript must also say it;
+    # capture withholds a named primary's request, so its step 0 is a withheld gap.
+    if not (
+        _says(events[0], "owner", first.content) if source.ordinary else events[0].kind == "gap"
+    ):
         return AgyAssignment("unknown", "root_mismatch", None, None, (), None)
     execution = first.execution
     root = AgyStep(0, events[0].native_event_id, first.content)
@@ -266,8 +323,6 @@ def _judge(
         return outcome("pending", "running")
     if executions[0][2] != execution:
         return outcome("unknown", "other_execution")
-    if any(step.kind not in _QUALIFIED_KINDS for step in steps):
-        return outcome("unknown", "step_unqualified")
     state, terminal, _ = executions[0]
     if state == _CANCELLED:
         return outcome("unknown", "cancelled")
@@ -286,9 +341,12 @@ def _judge(
     # longer transcript can hold a successor the database has not recorded yet.
     if not caught_up or len(events) != len(steps):
         return outcome("pending", "close_not_flushed")
+    if not _observed_tools(steps, terminal):
+        return outcome("unknown", "step_unqualified")
     last = steps[terminal]
     if (
         last.kind != _PLANNER_RESPONSE
+        or last.detail != ""
         or last.content is None
         or not _says(events[terminal], "assistant", last.content)
     ):
@@ -305,8 +363,9 @@ def reconcile(
         raise InvalidAgentRequest("agy assignment reconciliation requires an antigravity home")
     root = codec.store(home)
     path = root / "conversations" / f"{codec.uuid(conversation_id)}.db"
+    source = codec.source_for(root, conversation_id)
     steps, executions, digest = _snapshot(path, conversation_id)
-    result = _judge(home, conversation_id, steps, executions, brief_sha256, close)
+    result = _judge(home, conversation_id, source, steps, executions, brief_sha256, close)
     if _snapshot(path, conversation_id)[2] != digest:
         raise ArchiveError("unavailable")
     return result
