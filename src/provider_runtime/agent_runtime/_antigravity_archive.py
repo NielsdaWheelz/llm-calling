@@ -507,12 +507,23 @@ class Scan:
     head: str | None
     created: datetime | None
     complete: bool
-    file_version: tuple[int, ...]
+    file_version: tuple[int, ...] | None
     digest: bytes
 
 
 def transcript(root: Path, identifier: str) -> Path:
     return root / "brain" / identifier / ".system_generated/logs/transcript_full.jsonl"
+
+
+def empty_before_log(root: Path, identifier: str) -> bool:
+    """Stock creates the brain and an empty database before writing its first input."""
+    brain = root / "brain" / identifier
+    return (
+        brain.is_dir()
+        and brain.resolve() == brain
+        and not os.path.lexists(brain / ".system_generated")
+        and native_count(root, identifier) == (0, True)
+    )
 
 
 def scan(
@@ -623,6 +634,15 @@ def scan(
                 or native_count(root, source.item.native_id) != stored
             ):
                 raise ArchiveBoundaryUncertain()
+    except FileNotFoundError:
+        if (
+            rows
+            or not source.idle
+            or stored != (0, True)
+            or not empty_before_log(root, source.item.native_id)
+        ):
+            raise ArchiveError("unavailable") from None
+        before = None
     except OSError:
         raise ArchiveError("unavailable") from None
     # Complete only when the database's last execution closed at the transcript's end.
@@ -679,10 +699,12 @@ def inventory(home: ArchiveHome, *, with_heads: bool, capture: bool) -> ArchiveI
             changed = False
             if item.native_id in versions:
                 try:
-                    changed = (
-                        version(transcript(root, item.native_id).stat()) != versions[item.native_id]
-                    )
-                except OSError:
+                    observed = versions[item.native_id]
+                    if observed is None:
+                        changed = not empty_before_log(root, item.native_id)
+                    else:
+                        changed = version(transcript(root, item.native_id).stat()) != observed
+                except (OSError, ArchiveError):
                     changed = True
             if changed or previous != current:
                 items[i] = replace(item, head_event_id=None, head_error="unavailable")

@@ -259,8 +259,7 @@ def _judge(
     assert first.content is not None
     # Both native copies already equal the brief. The transcript must also say it, as
     # owner speech or, for a named primary, as text of an unattributed speaker.
-    input_role = "unknown" if source.named else "owner"
-    if not _says(events[0], input_role, first.content):
+    if not _says(events[0], "unknown" if source.named else "owner", first.content):
         return AgyAssignment("unknown", "root_mismatch", None, None, (), None)
     execution = first.execution
     root = AgyStep(0, events[0].native_event_id, first.content)
@@ -292,12 +291,10 @@ def _judge(
             and hashlib.sha256(successor.content).hexdigest() == close.next_input_sha256
         ):
             return outcome("unknown", "other_execution")
-        if len(events) <= cut:
+        if len(events) < cut:
             return outcome("pending", "close_not_flushed")
-        if not _says(events[cut], input_role, successor.content):
-            return outcome("unknown", "other_execution")
-        # The matching successor occurrence proves the original transcript prefix
-        # has flushed, independently of work still open beyond that boundary.
+        # The host and database delimit this closed execution. The original
+        # transcript must reach its final; later input can remain private or open.
         original_flushed = True
         events, steps = events[:cut], steps[:cut]
     if not executions:

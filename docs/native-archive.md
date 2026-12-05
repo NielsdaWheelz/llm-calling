@@ -476,9 +476,11 @@ row names the last step in `data.3` and that step's execution (`metadata.12`) in
 `data.9`. qualified terminal states in `data.1` are 4 (close), 2 (cancel), and
 9 on a completed user-input step (`step_type=14`, `status=3`). stock emitted
 `TERMINAL_CUSTOM_HOOK` for the latter when it refused a subsequent invocation.
-a database with no step and no executor row is closed and empty: with a present,
-empty transcript and an idle summary the conversation is complete with no head,
-as before. no step with any executor row stays pending.
+a database with no steps or executor rows and an idle summary can be complete
+with no head. stock either has an empty transcript or has created the brain
+directory without its first `.system_generated` directory. inventory rechecks
+that empty shape. a missing transcript in an existing log directory stays
+unavailable. zero steps with any executor row stays pending.
 a transcript step beyond the database count is boundary uncertain. so is a
 count or close that changes during the transcript read. an incomplete line, a
 non-`DONE` final step, a transcript behind the database, or a last step outside a
@@ -534,6 +536,6 @@ and is reported as steering. after the original stop, a denied successor
 invocation identifies a possible boundary by its user-step index and digest.
 the native database must close the original execution immediately before that
 step and assign every subsequent step to another execution. the transcript must
-show that exact successor request at that index. then the reader can seal the
-original final even while later work remains open. an unverified second
+reach the original final and reproduce its exact bytes. then the reader can
+seal that final even while later work remains open. an unverified second
 execution stays `unknown`; an incomplete transcript stays pending.
