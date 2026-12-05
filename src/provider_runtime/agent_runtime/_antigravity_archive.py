@@ -324,17 +324,18 @@ def native_count(root: Path, identifier: str) -> tuple[int, bool]:
     Steps are indexed from zero without gaps. An execution is closed when its
     `executor_metadata` row (the highest) has a close state at `data.1`, names the last
     step at `data.3`, and names the last step's own execution (`metadata.12`) at `data.9`.
-    Only that step's metadata and that executor row are decoded.
+    Only that step's metadata and that executor row are decoded. A database with no step
+    and no executor row has nothing open, so it is closed and empty.
     """
     with conversation(root, identifier) as db:
         count, first, last = db.execute("SELECT count(*), min(idx), max(idx) FROM steps").fetchone()
-        if count == 0:
-            return 0, False
-        if (first, last) != (0, count - 1):
-            raise ArchiveError("source_conflict")
         executor = db.execute(
             "SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1"
         ).fetchone()
+        if count == 0:
+            return 0, executor is None
+        if (first, last) != (0, count - 1):
+            raise ArchiveError("source_conflict")
         (metadata,) = db.execute("SELECT metadata FROM steps WHERE idx = ?", (last,)).fetchone()
         if executor is None:
             return count, False

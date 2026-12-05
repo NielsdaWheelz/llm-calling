@@ -474,6 +474,9 @@ derived and is never read. on 2026-12-05 stock rewrote it below the native steps
 the database's last execution is closed when its highest `executor_metadata`
 row has `data.1` 4 (close) or 2 (cancel), `data.3` = the last step, and `data.9`
 = that step's `metadata.12`. only that step's metadata and that row are decoded.
+a database with no step and no executor row is closed and empty: with a present,
+empty transcript and an idle summary the conversation is complete with no head,
+as before. no step with any executor row stays pending.
 a transcript step beyond the database count is boundary uncertain. so is a
 count or close that changes during the transcript read. an incomplete line, a
 non-`DONE` final step, a transcript behind the database, or a last step outside a
