@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -47,6 +48,8 @@ _PLANNER_RESPONSE = 15
 _SYSTEM_MESSAGE = 101
 _GENERIC = 132
 _IDLE_NOTICE = 3
+# `executor_metadata.data.1` of a closed execution: a normal close and a cancellation.
+_CLOSES = (4, 2)
 _IDLE_PREFIX = "Subagent {} has gone idle. This was the subagent's most recent response: "
 # The transcript row of a system message, filled with its timestamp and typed body.
 _SYSTEM_FRAME = (
@@ -101,7 +104,6 @@ def uuid(value: object) -> str:
 @dataclass(frozen=True)
 class Source:
     item: ArchiveConversation
-    count: int
     idle: bool
     # Unparented, undelegated and from the default source. Only a top-level
     # conversation has a qualified owner.
@@ -115,13 +117,17 @@ class Source:
 
 
 def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
-    """Read a single sqlite snapshot. Never select summaries, search bodies or raw blobs."""
+    """Read a single sqlite snapshot. Never select summaries, search bodies or raw blobs.
+
+    The index owns enumeration, parentage and activity. Its `step_count` is derived, and
+    stock has rewritten it below the native steps, so the count comes from `native_count`.
+    """
     path = root / "conversation_summaries.db"
     where = " WHERE s.conversation_id = :id" if identifier is not None else ""
     header_filter = " AND conversation_id = :id" if identifier is not None else ""
     sql = f"""
         SELECT s.conversation_id, s.parent_conversation_id, p.parent_id,
-               s.step_count, s.last_modified_time, s.status, s.not_fully_idle,
+               s.last_modified_time, s.status, s.not_fully_idle,
                s.nesting_depth, s.source = '', s.agent_name = '', h.archived, h.headers
         FROM conversation_summaries s
         LEFT JOIN conversation_parents p ON p.conversation_id = s.conversation_id
@@ -145,7 +151,6 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
                     key,
                     declared,
                     mapped,
-                    count,
                     modified,
                     status,
                     busy,
@@ -163,8 +168,6 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
                 updated = timestamp(modified)
                 if (
                     updated is None
-                    or type(count) is not int
-                    or count < 0
                     or type(depth) is not int
                     or depth < 0
                     or busy not in (0, 1)
@@ -183,7 +186,6 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
                 top_level = not parent and depth == 0 and plain == 1
                 result[key] = Source(
                     item,
-                    count,
                     status == "CASCADE_RUN_STATUS_IDLE" and not busy,
                     top_level,
                     bool(parent) and depth > 0 and plain == 1,
@@ -274,13 +276,9 @@ def field(data: object, *path: int) -> int | bytes | None:
     return cast(int | bytes, value)
 
 
-def native_steps(
-    root: Path, identifier: str, only: int | None = None
-) -> dict[int, tuple[int, bytes]]:
-    """Step types and payloads of one conversation database, from one read snapshot.
-
-    `only` reads a single step, so no other private payload is loaded.
-    """
+@contextmanager
+def conversation(root: Path, identifier: str) -> Iterator[sqlite3.Connection]:
+    """One read snapshot of a conversation database, the native store of its steps."""
     path = root / "conversations" / f"{identifier}.db"
     try:
         if path.resolve(strict=True) != path:
@@ -291,22 +289,63 @@ def native_steps(
                 "SELECT cascade_id FROM trajectory_meta"
             ).fetchall() != [(identifier,)]:
                 raise ArchiveError("unsupported")
-            steps = {}
-            query = "SELECT idx, step_type, step_payload FROM steps"
-            selected = (
-                db.execute(query) if only is None else db.execute(query + " WHERE idx = ?", (only,))
-            )
-            for index, kind, payload in selected:
-                if type(index) is not int or type(kind) is not int or type(payload) is not bytes:
-                    raise ArchiveError("unsupported")
-                steps[index] = (kind, payload)
-            return steps
+            yield db
     except sqlite3.OperationalError as error:
         if error.sqlite_errorcode == sqlite3.SQLITE_ERROR:
             raise ArchiveError("unsupported") from None
         raise ArchiveError("unavailable") from None
     except (OSError, sqlite3.DatabaseError):
         raise ArchiveError("unavailable") from None
+
+
+def native_steps(
+    root: Path, identifier: str, only: int | None = None
+) -> dict[int, tuple[int, bytes]]:
+    """Step types and payloads of one conversation database, from one read snapshot.
+
+    `only` reads a single step, so no other private payload is loaded.
+    """
+    with conversation(root, identifier) as db:
+        steps = {}
+        query = "SELECT idx, step_type, step_payload FROM steps"
+        selected = (
+            db.execute(query) if only is None else db.execute(query + " WHERE idx = ?", (only,))
+        )
+        for index, kind, payload in selected:
+            if type(index) is not int or type(kind) is not int or type(payload) is not bytes:
+                raise ArchiveError("unsupported")
+            steps[index] = (kind, payload)
+        return steps
+
+
+def native_count(root: Path, identifier: str) -> tuple[int, bool]:
+    """The native step count, and whether the last execution closed at the last step.
+
+    Steps are indexed from zero without gaps. An execution is closed when its
+    `executor_metadata` row (the highest) has a close state at `data.1`, names the last
+    step at `data.3`, and names the last step's own execution (`metadata.12`) at `data.9`.
+    Only that step's metadata and that executor row are decoded.
+    """
+    with conversation(root, identifier) as db:
+        count, first, last = db.execute("SELECT count(*), min(idx), max(idx) FROM steps").fetchone()
+        if count == 0:
+            return 0, False
+        if (first, last) != (0, count - 1):
+            raise ArchiveError("source_conflict")
+        executor = db.execute(
+            "SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1"
+        ).fetchone()
+        (metadata,) = db.execute("SELECT metadata FROM steps WHERE idx = ?", (last,)).fetchone()
+        if executor is None:
+            return count, False
+        execution = field(executor[0], 9)
+        return count, (
+            field(executor[0], 1) in _CLOSES
+            and field(executor[0], 3) == last
+            and isinstance(execution, bytes)
+            and bool(execution)
+            and field(metadata, 12) == execution
+        )
 
 
 def worker(root: Path, source: Source) -> bool:
@@ -491,6 +530,7 @@ def scan(
     complete = source.idle
     held: dict[str, object] | None = None
     steps: dict[int, tuple[int, bytes]] | None = None
+    stored = native_count(root, source.item.native_id)
     try:
         if path.resolve(strict=True) != path:
             raise ArchiveError("source_conflict")
@@ -569,12 +609,18 @@ def scan(
                         entries.append(entry)
                     count += 1
             complete &= held is None
-            # A held tail is outside the cut, as it may precede its summary count.
-            if version(path.stat()) != before or rows - (held is not None) > source.count:
+            # A held tail is outside the cut, as it may precede its database step. The
+            # count and close must hold across the whole transcript read.
+            if (
+                version(path.stat()) != before
+                or rows - (held is not None) > stored[0]
+                or native_count(root, source.item.native_id) != stored
+            ):
                 raise ArchiveBoundaryUncertain()
     except OSError:
         raise ArchiveError("unavailable") from None
-    complete &= count == source.count
+    # Complete only when the database's last execution closed at the transcript's end.
+    complete &= stored == (count, True)
     page = select(
         entries,
         after=after,

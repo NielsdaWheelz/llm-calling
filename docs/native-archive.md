@@ -404,6 +404,7 @@ steps have no writer-version field. capabilities advertise enumeration and
 reading only.
 
 inventory enumerates `conversation_summaries` regardless of activity or depth.
+that index owns enumeration, parentage and idle status, not the step count.
 the native search header supplies archived state when present. listing leaves
 creation time unknown until a complete transcript supplies its first step time.
 the summary parent and the parent mapping must agree when both exist. parent
@@ -464,10 +465,23 @@ prefix hashes the ordered binary native digests through that index. rewriting
 an admitted projection changes the cursor at that step and its successors.
 a step that is not `DONE` and has a later step is history: failed tools stay
 `ERROR` and launched background commands stay `RUNNING` permanently on 1.5.25.
-it becomes a content-free gap. an incomplete line, a non-`DONE` final step, or a
-transcript behind the indexed count leaves a readable prefix and a pending head. an idle, stable source with the
-indexed count and a complete final line can supply a head. an archive head
-identifies a source boundary. the log supplies no verified turn linkage or
+it becomes a content-free gap.
+
+the step count comes from `conversations/<uuid>.db`, the native step store:
+`steps.idx` must run from zero without gaps. the summary index's `step_count` is
+derived and is never read. on 2026-12-05 stock rewrote it below the native steps
+(6 to 3, 4 to 0) under unchanged transcripts and databases, which stalled capture.
+the database's last execution is closed when its highest `executor_metadata`
+row has `data.1` 4 (close) or 2 (cancel), `data.3` = the last step, and `data.9`
+= that step's `metadata.12`. only that step's metadata and that row are decoded.
+a transcript step beyond the database count is boundary uncertain. so is a
+count or close that changes during the transcript read. an incomplete line, a
+non-`DONE` final step, a transcript behind the database, or a last step outside a
+closed execution leaves a readable prefix and a pending head. a missing database
+is `unavailable`. an idle summary, a stable source, a complete final line, the
+database count and its closed last execution together supply a head. an
+idle-looking conversation whose last step stock writes outside an execution has
+no specimen and stays pending. an archive head identifies a source boundary. the log supplies no verified turn linkage or
 assignment completion reason.
 
 ### agy assignment reconciliation
