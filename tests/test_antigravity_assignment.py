@@ -16,7 +16,7 @@ import pytest
 
 from provider_runtime.agent_runtime import _antigravity_archive
 from provider_runtime.agent_runtime.antigravity_assignment import AgyClose, reconcile
-from provider_runtime.agent_runtime.archive import ArchiveError, ArchiveHome
+from provider_runtime.agent_runtime.archive import ArchiveError, ArchiveHome, ArchiveRead
 
 CID = "11111111-2222-4333-8444-555555555555"
 ROOT = "9a7cbd9f-2dac-4914-ba65-768fcd497bf9"
@@ -174,6 +174,7 @@ def test_failed_tool_step_does_not_stall_history(home: ArchiveHome) -> None:
     result = reconcile(home, CID, sha(BRIEF), close())
     assert result.state == "completed"
     page = _antigravity_archive.read(home, CID, after=None, checkpoint=None, capture=False)
+    assert isinstance(page, ArchiveRead)
     assert [(e.role, e.kind) for e in page.events][2] == ("unknown", "gap")
     assert page.caught_up
 
@@ -181,6 +182,7 @@ def test_failed_tool_step_does_not_stall_history(home: ArchiveHome) -> None:
 def test_unfinished_tail_is_not_history(home: ArchiveHome) -> None:
     write_store(home.state_root, [user(BRIEF), planner("x"), tool(status="RUNNING")], [])
     page = _antigravity_archive.read(home, CID, after=None, checkpoint=None, capture=False)
+    assert isinstance(page, ArchiveRead)
     assert len(page.events) == 2 and not page.caught_up
     with pytest.raises(ArchiveError):
         _antigravity_archive.head(home, CID, capture=False)
@@ -297,20 +299,21 @@ def test_cli_pages_exact_final_bytes(home: ArchiveHome) -> None:
             "lastUserInputSha256": sha(BRIEF),
         },
     }
-    received, offset, first = b"", 0, None
+    received, offset, pages = b"", 0, []
     while offset is not None:
         code, response = run_cli(home, {**request, "finalOffset": offset})
         assert code == 0 and response["ok"]
         result = response["result"]
         assert result["state"] == "completed" and "reason" not in result
         final = result["final"]
-        first = first or (result["root"], final["occurrenceId"], final["sha256"])
-        assert (result["root"], final["occurrenceId"], final["sha256"]) == first
+        pages.append((result["root"], final["occurrenceId"], final["sha256"]))
         assert final["offset"] == offset
         chunk = base64.b64decode(final["chunkBase64"], validate=True)
         assert len(chunk) <= 32768
         received += chunk
         offset = final["nextOffset"]
+    first = pages[0]
+    assert len(pages) > 1 and all(page == first for page in pages)
     assert received == long.encode() and hashlib.sha256(received).hexdigest() == first[2]
     assert first[0] == {
         "stepIndex": 0,
@@ -337,7 +340,7 @@ def test_cli_reports_pending_without_content(home: ArchiveHome) -> None:
     [
         b'{"home":"/x","home":"/y"}',
         {"home": "relative", "conversationId": CID, "briefSha256": "0" * 64},
-        {"home": "/x", "conversationId": CID.upper(), "briefSha256": "0" * 64},
+        {"home": "/x", "conversationId": ROOT.upper(), "briefSha256": "0" * 64},
         {"home": "/x", "conversationId": CID, "briefSha256": "0" * 64, "close": None},
         {"home": "/x", "conversationId": CID, "briefSha256": "0" * 64, "brief": "text"},
     ],

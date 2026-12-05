@@ -236,7 +236,9 @@ def project(row: dict[str, object], index: int, ordinary: bool) -> ArchiveEvent:
     content = row.get("content")
     body = None
     role: ArchiveRole = "unknown"
-    if isinstance(content, str):
+    # A failed, cancelled or background step stays non-DONE after later steps exist.
+    # Only a finished step carries a body.
+    if isinstance(content, str) and row.get("status") == "DONE":
         if ordinary and (source, kind) == ("USER_EXPLICIT", "USER_INPUT") and row.keys() <= _COMMON:
             body = request_body(content)
             role = "owner"
@@ -286,9 +288,10 @@ def scan(
     found = boundary is None
     entries: list[ArchiveEntry] = []
     proof = hashlib.sha256()
-    count = 0
+    count = rows = 0
     head = created = None
     complete = source.idle
+    held: dict[str, object] | None = None
     try:
         if path.resolve(strict=True) != path:
             raise ArchiveError("source_conflict")
@@ -300,26 +303,35 @@ def scan(
                     complete = False
                     break
                 index = row.get("step_index")
-                if type(index) is not int or index != count:
+                if type(index) is not int or index != rows:
                     raise ArchiveError("source_conflict")
-                if count >= MAX_ARCHIVE_EVENTS:
+                if rows >= MAX_ARCHIVE_EVENTS:
                     raise ArchiveError("event_too_large")
-                if string(row.get("status"), limit=256) != "DONE":
-                    complete = False
-                    break
-                native = project(row, index, source.ordinary)
-                # The native index is positional. Bind its prefix so a rewritten
-                # activation step cannot silently match an older exclusive cut.
-                proof.update(bytes.fromhex(native.native_digest))
-                head = f"{native.native_event_id}:{proof.hexdigest()}"
-                native = replace(native, native_event_id=head)
-                if count == 0:
-                    created = native.occurred_at
-                count += 1
-                found |= head == boundary
-                if with_page and found and len(entries) < ARCHIVE_PAGE_EVENTS + 2:
-                    entries.append(occurrence(native) if capture else native)
-            if version(path.stat()) != before or count > source.count:
+                rows += 1
+                # A failed, cancelled or background step stays non-DONE after later
+                # steps exist, so it is history once a later row follows it. At the
+                # tail it may still be written, so it stays outside the cut.
+                ready = [] if held is None else [held]
+                held = None
+                if string(row.get("status"), limit=256) == "DONE":
+                    ready.append(row)
+                else:
+                    held = row
+                for row in ready:
+                    native = project(row, count, source.ordinary)
+                    # The native index is positional. Bind its prefix so a rewritten
+                    # activation step cannot silently match an older exclusive cut.
+                    proof.update(bytes.fromhex(native.native_digest))
+                    head = f"{native.native_event_id}:{proof.hexdigest()}"
+                    native = replace(native, native_event_id=head)
+                    if count == 0:
+                        created = native.occurred_at
+                    count += 1
+                    found |= head == boundary
+                    if with_page and found and len(entries) < ARCHIVE_PAGE_EVENTS + 2:
+                        entries.append(occurrence(native) if capture else native)
+            complete &= held is None
+            if version(path.stat()) != before or rows > source.count:
                 raise ArchiveBoundaryUncertain()
     except OSError:
         raise ArchiveError("unavailable") from None

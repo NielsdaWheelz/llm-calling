@@ -424,8 +424,39 @@ cannot supply missing originals.
 the conversation-scoped cursor is `step:<native index>:<prefix sha256>`. the
 prefix hashes the ordered binary native digests through that index. rewriting
 an admitted projection changes the cursor at that step and its successors.
-an incomplete line, unfinished step, or a transcript behind the indexed count
-leaves a readable prefix and a pending head. an idle, stable source with the
+a step that is not `DONE` and has a later step is history: failed tools stay
+`ERROR` and launched background commands stay `RUNNING` permanently on 1.5.25.
+it becomes a content-free gap. an incomplete line, a non-`DONE` final step, or a
+transcript behind the indexed count leaves a readable prefix and a pending head. an idle, stable source with the
 indexed count and a complete final line can supply a head. an archive head
 identifies a source boundary. the log supplies no verified turn linkage or
 assignment completion reason.
+
+### agy assignment reconciliation
+
+`antigravity_assignment.reconcile` and its console script
+`provider-runtime-agy-assignment` answer one question for skid: did the fresh
+conversation it launched with a claimed brief finish with an exact native answer?
+one json request carries the home, conversation id, brief digest, the latest
+recorded `Stop` hook fields and a byte offset into the final. the response is
+`pending`, `completed` or `unknown` with a closed reason set. the final is returned
+as base64 pages of at most 32 KiB with its digest and archive occurrence id.
+
+the transcript cannot link steps to an execution, so the reconciler also reads
+`conversations/<uuid>.db` read-only. on the pinned 1.5.25 binary, user input
+(`step_type 14`, format 0) holds identical raw bytes at `step_payload.19.2` and
+`19.3.1`; a visible planner answer (`step_type 15`, format 0) holds identical bytes
+at `20.1` and `20.8`; `steps.metadata.12` and `executor_metadata.data.9` name the
+native execution; `data.3` names its terminal step and `data.1` is 4 on a normal
+close and 2 when cancelled. these numbers are observations, not a published
+contract. a divergent copy or an unexpected shape is `unsupported`.
+
+`completed` requires all of: step 0 is the brief, and the archive reads it as the
+owner request with the same bytes; exactly one execution, holding every step and
+closed at the last step; a close with `fullyIdle` and `NO_TOOL_CALL` whose input
+digest names the execution's last user input; and an archive assistant text at the
+terminal step equal to the native answer. a stock send-immediately correction
+joins the execution and is reported as steering. a queued or later human turn, a
+background completion or any second execution is `unknown`. a close read after
+newer input is therefore `unknown`; the caller must reconcile promptly after the
+hook and seal on the first `completed`.
