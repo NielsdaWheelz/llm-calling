@@ -25,6 +25,13 @@ CALL = "call_9708330990930683711"
 MESSAGE = "da37c9bf-eba6-49df-859d-751ab2e38707"
 REPORT = "herons=7 egrets=3 tag=eb22f502"
 PREFIX = "Subagent {} has gone idle. This was the subagent's most recent response: "
+AT = "2026-12-05T11:55:35Z"
+# Stock's transcript frame of a system message, as observed on 1.5.25.
+FRAME = (
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the"
+    " system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message]"
+    " timestamp={} sender=system priority=MESSAGE_PRIORITY_HIGH content={}\n</SYSTEM_MESSAGE>"
+)
 
 
 def varint(value: int) -> bytes:
@@ -53,13 +60,13 @@ def user(text: str) -> tuple[dict, int, bytes]:
     return row, 14, pb((1, 14), (19, pb((2, text), (3, pb((1, text))))))
 
 
-def planner(text: str, call: tuple[str, str] | None = None) -> tuple[dict, int, bytes]:
+def planner(text: str, call: tuple[str | bytes, str] | None = None) -> tuple[dict, int, bytes]:
     row = {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": text, "model": "m"}
     calls = [(7, pb((1, call[0]), (2, call[1])))] if call else []
     return row, 15, pb((1, 15), (20, pb((1, text), *calls, (8, text))))
 
 
-def launch(child: str, call: str = CALL) -> tuple[dict, int, bytes]:
+def launch(child: str, call: str | bytes = CALL) -> tuple[dict, int, bytes]:
     result = pb(
         (2, pb((3, pb((9, pb((5, pb((1, child))))))), (6, pb((2, pb((2, pb((1, child)))))))))
     )
@@ -67,15 +74,23 @@ def launch(child: str, call: str = CALL) -> tuple[dict, int, bytes]:
     return {"source": "MODEL", "type": "GENERIC", "content": "created"}, 132, payload
 
 
-def notice(owner: str, child: str, body: str, sender: str = "system") -> tuple[dict, int, bytes]:
+def notice(
+    owner: str,
+    child: str | bytes,
+    body: str,
+    *,
+    framed: str | None = None,
+    message_id: str = MESSAGE,
+) -> tuple[dict, int, bytes]:
     message = pb(
-        (1, MESSAGE),
+        (1, message_id),
         (2, owner),
-        (3, sender),
+        (3, "system"),
         (4, body),
         (12, pb((4, child), (5, 3), (6, owner), (9, 1))),
     )
-    row = {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>"}
+    content = FRAME.format(AT, body if framed is None else framed)
+    row = {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": content, "created_at": AT}
     return row, 101, pb((1, 101), (114, pb((4, message))))
 
 
@@ -90,7 +105,7 @@ def conversation(root: Path, cid: str, steps: list[tuple[dict, int, bytes]]) -> 
     logs = root / "brain" / cid / ".system_generated/logs"
     logs.mkdir(parents=True, exist_ok=True)
     lines = [
-        json.dumps({**row, "step_index": i, "status": "DONE", "created_at": "2026-12-05T11:55:27Z"})
+        json.dumps({"created_at": "2026-12-05T11:55:27Z", **row, "step_index": i, "status": "DONE"})
         for i, (row, _, _) in enumerate(steps)
     ]
     (logs / "transcript_full.jsonl").write_text("".join(line + "\n" for line in lines))
@@ -114,6 +129,9 @@ def conversation(root: Path, cid: str, steps: list[tuple[dict, int, bytes]]) -> 
                 "INSERT INTO steps VALUES (?, ?, 3, ?, ?, 0, NULL, NULL)",
                 (i, kind, pb((12, "e")), payload),
             )
+            # Step 0 of a worker is the only one its origin needs; a later step is never read.
+            if cid == CHILD and i > 0:
+                db.execute("UPDATE steps SET step_payload = NULL WHERE idx = ?", (i,))
         db.commit()
 
 
@@ -166,13 +184,18 @@ def family(
     body: str | None = None,
     launched: str = CHILD,
     first: tuple[dict, int, bytes] | None = None,
+    call: str | bytes = CALL,
+    sender: str | bytes = CHILD,
+    framed: str | None = None,
+    message_id: str = MESSAGE,
 ) -> None:
+    text = PREFIX.format(CHILD) + REPORT if body is None else body
     parent = [
         user("Synthetic packets. Have field-analyst tally them."),
-        planner("", (CALL, "invoke_subagent")),
-        launch(launched),
+        planner("", (call, "invoke_subagent")),
+        launch(launched, call),
         planner("waiting"),
-        notice(PARENT, CHILD, PREFIX.format(CHILD) + REPORT if body is None else body),
+        notice(PARENT, sender, text, framed=framed, message_id=message_id),
         planner(REPORT + " (via field-analyst)"),
     ]
     child = [first or instruction(PARENT, CHILD), planner(REPORT)]
@@ -219,8 +242,9 @@ def test_parent_retains_only_the_attributed_report(home: ArchiveHome) -> None:
     delivery = report.attributes["delivery"]
     assert isinstance(delivery, dict)
     assert delivery["kind"] == "report"
-    assert (delivery["sender_id"], delivery["call_id"]) == (CHILD, CALL)
-    assert delivery["delivery_id"] == MESSAGE
+    # Only transcript-bound values enter the record; the database only proves them.
+    assert delivery["sender_id"] == CHILD
+    assert "call_id" not in delivery and "delivery_id" not in delivery
     assert delivery["carrier_event_id"] == carrier.native_event_id
     # The raw read keeps the native step content-free.
     page = agy.read(home, PARENT, after=None, checkpoint=None, capture=False)
@@ -234,6 +258,10 @@ def test_parent_retains_only_the_attributed_report(home: ArchiveHome) -> None:
         {"launched": "a1b2c3d4-0000-4000-8000-000000000009"},
         {"body": "Subagent someone else has gone idle. This was its response: " + REPORT},
         {"body": PREFIX.format(CHILD)},
+        {"framed": PREFIX.format(CHILD) + "herons=8 egrets=3 tag=eb22f502"},
+        {"call": "call_\u00e9"},
+        {"call": b"call_\xff"},
+        {"sender": b"\xff" * 36},
     ],
 )
 def test_unproven_notice_stays_a_gap(home: ArchiveHome, case: dict[str, Any]) -> None:
@@ -259,3 +287,14 @@ def test_notice_ahead_of_the_database_is_retried(home: ArchiveHome) -> None:
         db.commit()
     with pytest.raises(ArchiveBoundaryUncertain):
         agy.read(home, PARENT, after=None, checkpoint=None, capture=True)
+
+
+def test_report_depends_on_the_transcript_alone(home: ArchiveHome) -> None:
+    family(home)
+    first = capture(home, PARENT).occurrences[4]
+    family(home, call="call_1", message_id="00000000-0000-4000-8000-000000000003")
+    second = capture(home, PARENT).occurrences[4]
+    assert (second.native_event_id, second.capture_digest) == (
+        first.native_event_id,
+        first.capture_digest,
+    )
