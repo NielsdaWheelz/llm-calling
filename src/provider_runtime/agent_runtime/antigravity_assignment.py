@@ -303,11 +303,8 @@ def _judge(
     if not events:
         return AgyAssignment("pending", "no_root_yet", None, None, (), None)
     assert first.content is not None
-    # Both native copies already equal the brief. An ordinary transcript must also say it;
-    # capture withholds a named primary's request, so its step 0 is a withheld gap.
-    if not (
-        _says(events[0], "owner", first.content) if source.ordinary else events[0].kind == "gap"
-    ):
+    # Both native copies already equal the brief. The transcript must also say it.
+    if not _says(events[0], "owner", first.content):
         return AgyAssignment("unknown", "root_mismatch", None, None, (), None)
     execution = first.execution
     root = AgyStep(0, events[0].native_event_id, first.content)

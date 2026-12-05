@@ -90,10 +90,12 @@ class Source:
     item: ArchiveConversation
     count: int
     idle: bool
-    ordinary: bool
-    # Unparented, undelegated and from the default source. A top-level conversation
-    # may still run a named primary agent, which ordinary capture withholds.
+    # Unparented, undelegated and from the default source. Only a top-level
+    # conversation has a qualified owner.
     top_level: bool
+    # A top-level conversation running a named primary agent. Only its launch brief
+    # is qualified owner speech; a later input may come from someone else.
+    named: bool
 
 
 def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
@@ -167,8 +169,8 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
                     item,
                     count,
                     status == "CASCADE_RUN_STATUS_IDLE" and not busy,
-                    top_level and unnamed == 1,
                     top_level,
+                    unnamed != 1,
                 )
                 if len(result) > MAX_ARCHIVE_EVENTS:
                     raise ArchiveError("event_too_large")
@@ -232,7 +234,7 @@ def request_body(content: str) -> str | None:
     return None if tail else body
 
 
-def project(row: dict[str, object], index: int, ordinary: bool) -> ArchiveEvent:
+def project(row: dict[str, object], index: int, owner: bool) -> ArchiveEvent:
     source, kind = row.get("source"), row.get("type")
     if type(source) is not str or len(source) > 256:
         source = None
@@ -244,7 +246,7 @@ def project(row: dict[str, object], index: int, ordinary: bool) -> ArchiveEvent:
     # A failed, cancelled or background step stays non-DONE after later steps exist.
     # Only a finished step carries a body.
     if isinstance(content, str) and row.get("status") == "DONE":
-        if ordinary and (source, kind) == ("USER_EXPLICIT", "USER_INPUT") and row.keys() <= _COMMON:
+        if owner and (source, kind) == ("USER_EXPLICIT", "USER_INPUT") and row.keys() <= _COMMON:
             body = request_body(content)
             role = "owner"
         elif (source, kind) == ("MODEL", "PLANNER_RESPONSE") and row.keys() <= _PLANNER:
@@ -286,7 +288,7 @@ def scan(
     checkpoint: str | None = None,
     with_page: bool = True,
 ) -> Scan:
-    if capture and not source.ordinary:
+    if capture and not source.top_level:
         raise ArchiveError("unsupported")
     path = transcript(root, source.item.native_id)
     boundary = checkpoint if checkpoint is not None else after
@@ -323,7 +325,8 @@ def scan(
                 else:
                     held = row
                 for row in ready:
-                    native = project(row, count, source.ordinary)
+                    owner = source.top_level and (count == 0 or not source.named)
+                    native = project(row, count, owner)
                     # The native index is positional. Bind its prefix so a rewritten
                     # activation step cannot silently match an older exclusive cut.
                     proof.update(bytes.fromhex(native.native_digest))
@@ -395,7 +398,7 @@ def inventory(home: ArchiveHome, *, with_heads: bool, capture: bool) -> ArchiveI
                 items[i] = replace(item, head_event_id=None, head_error="unavailable")
                 if (
                     current is None
-                    or previous.ordinary != current.ordinary
+                    or (previous.top_level, previous.named) != (current.top_level, current.named)
                     or (previous.item.parent_native_id != current.item.parent_native_id)
                 ):
                     complete = False
