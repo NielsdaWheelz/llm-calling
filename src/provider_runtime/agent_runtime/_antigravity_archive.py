@@ -94,7 +94,8 @@ class Source:
     # conversation has a qualified owner.
     top_level: bool
     # A top-level conversation running a named primary agent. Only its launch brief
-    # is qualified owner speech; a later input may come from someone else.
+    # is retained, as text of an unattributed speaker: a human or a caller's machine
+    # may have written it. A later input may come from someone else and is withheld.
     named: bool
 
 
@@ -234,7 +235,7 @@ def request_body(content: str) -> str | None:
     return None if tail else body
 
 
-def project(row: dict[str, object], index: int, owner: bool) -> ArchiveEvent:
+def project(row: dict[str, object], index: int, speaker: ArchiveRole | None) -> ArchiveEvent:
     source, kind = row.get("source"), row.get("type")
     if type(source) is not str or len(source) > 256:
         source = None
@@ -246,9 +247,10 @@ def project(row: dict[str, object], index: int, owner: bool) -> ArchiveEvent:
     # A failed, cancelled or background step stays non-DONE after later steps exist.
     # Only a finished step carries a body.
     if isinstance(content, str) and row.get("status") == "DONE":
-        if owner and (source, kind) == ("USER_EXPLICIT", "USER_INPUT") and row.keys() <= _COMMON:
+        explicit = (source, kind) == ("USER_EXPLICIT", "USER_INPUT")
+        if speaker is not None and explicit and row.keys() <= _COMMON:
             body = request_body(content)
-            role = "owner"
+            role = speaker
         elif (source, kind) == ("MODEL", "PLANNER_RESPONSE") and row.keys() <= _PLANNER:
             body = content
             role = "assistant"
@@ -325,8 +327,14 @@ def scan(
                 else:
                     held = row
                 for row in ready:
-                    owner = source.top_level and (count == 0 or not source.named)
-                    native = project(row, count, owner)
+                    # A named primary's launch brief keeps its exact text, but nothing
+                    # native proves whether a human or a caller's machine wrote it.
+                    speaker: ArchiveRole | None = None
+                    if source.top_level and not source.named:
+                        speaker = "owner"
+                    elif source.top_level and count == 0:
+                        speaker = "unknown"
+                    native = project(row, count, speaker)
                     # The native index is positional. Bind its prefix so a rewritten
                     # activation step cannot silently match an older exclusive cut.
                     proof.update(bytes.fromhex(native.native_digest))

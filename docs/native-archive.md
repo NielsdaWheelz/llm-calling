@@ -411,12 +411,14 @@ metadata proves a relationship. capture of a parented, nested or
 non-default-source agent is unsupported pending a qualified speaker and worker
 contract. a separately launched ordinary conversation has its own native id.
 a top-level conversation (no parent, depth zero, default source) may run a named
-primary agent, such as skid's `skid-file-research`. its launch brief at step 0 is
-owner speech like an ordinary request. on the two qualified specimens the
-envelope body equals both raw native input copies byte for byte. a later explicit
-input to a named primary is a gap, because its author need not be the brief's.
-the archive records no launcher: who started the conversation stays unknown, and
-a caller joins by native id and brief digest.
+primary agent, such as skid's `skid-file-research`. its launch brief at step 0 keeps
+its exact text with speaker `unknown`. the native role says only that it entered as
+explicit input. it does not say whether a human or a caller's machine wrote it.
+skid and jarvis write their briefs by machine, so the brief must never be owner
+speech. on the two qualified specimens the envelope body equals both raw native
+input copies byte for byte. a later explicit input to a named primary is a gap,
+because its author need not be the brief's. the archive records no launcher. a
+caller that holds its own seal joins by native id and brief digest.
 
 the source is the indexed conversation's
 `brain/<uuid>/.system_generated/logs/transcript_full.jsonl`. every complete
@@ -460,8 +462,9 @@ contract. a divergent copy or an unexpected shape is `unsupported`.
 
 `completed` requires all of:
 - the conversation is top level: no parent, depth zero, default source.
-- step 0 is the brief, and the archive reads it as the owner request with the same
-  bytes, with or without a named primary.
+- step 0 is the brief. the archive reads it with the same bytes, as the owner
+  request of an ordinary conversation, or as text of an `unknown` speaker under a
+  named primary.
 - exactly one execution, holding every step and closed at the last step.
 - between root and final, only send-immediately input, or a planner naming exactly
   one call (`step_payload.20.7.2`) to `run_command` or `read_file`, followed by its
