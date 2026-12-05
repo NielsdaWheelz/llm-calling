@@ -26,7 +26,7 @@ MEMORY_TOOL_NAMES = frozenset(
     )
 )
 
-type ArchiveProvider = Literal["codex", "claude"]
+type ArchiveProvider = Literal["codex", "claude", "antigravity"]
 type ArchiveRole = Literal["owner", "assistant", "peer", "tool", "host", "unknown"]
 type ArchiveKind = Literal[
     "text",
@@ -78,7 +78,7 @@ class ArchiveHome:
 
     def __post_init__(self) -> None:
         if (
-            self.provider not in ("codex", "claude")
+            self.provider not in ("codex", "claude", "antigravity")
             or not isinstance(self.state_root, Path)
             or not self.state_root.is_absolute()
         ):
@@ -87,8 +87,8 @@ class ArchiveHome:
             not isinstance(self.codex_endpoint, CodexUnixEndpoint | CodexWebSocketEndpoint)
         ):
             raise InvalidAgentRequest("Codex archive requires an explicit app-server endpoint")
-        if self.provider == "claude" and self.codex_endpoint is not None:
-            raise InvalidAgentRequest("Claude archive reads transcripts, not a Codex endpoint")
+        if self.provider != "codex" and self.codex_endpoint is not None:
+            raise InvalidAgentRequest("only a Codex archive accepts a Codex endpoint")
         if not self.memory_server or len(self.memory_server.encode("utf-8")) > 256:
             raise InvalidAgentRequest("archive memory server binding must be bounded and nonempty")
 
@@ -106,9 +106,9 @@ class ArchiveCapabilities:
 @dataclass(frozen=True, slots=True)
 class ArchiveConversation:
     native_id: str
-    created_at: datetime
+    created_at: datetime | None
     updated_at: datetime
-    archived: bool
+    archived: bool | None
     internal: bool
     relation: Literal["child", "fork"] | None = None
     parent_native_id: str | None = None
@@ -195,6 +195,10 @@ async def archive_capabilities(home: ArchiveHome) -> ArchiveCapabilities:
         from ._codex_archive import capabilities
 
         return await capabilities(home)
+    if home.provider == "antigravity":
+        from ._antigravity_archive import capabilities as agy_capabilities
+
+        return await asyncio.to_thread(agy_capabilities, home)
     from ._process import ProcessLimits, capture_process_output
     from .errors import ExecutableUnavailable, ProtocolDefect
 
@@ -230,7 +234,10 @@ async def archive_list(
         from ._codex_archive import inventory
 
         return await inventory(home, with_heads=with_heads, capture=capture)
-    from ._claude_archive import inventory
+    if home.provider == "antigravity":
+        from ._antigravity_archive import inventory
+    else:
+        from ._claude_archive import inventory
 
     return await asyncio.to_thread(inventory, home, with_heads=with_heads, capture=capture)
 
@@ -289,7 +296,10 @@ async def _read(
             capture=capture,
             resume_selected=resume_selected,
         )
-    from ._claude_archive import read
+    if home.provider == "antigravity":
+        from ._antigravity_archive import read
+    else:
+        from ._claude_archive import read
 
     return await asyncio.to_thread(
         read, home, native_id, after=after, checkpoint=from_event_id, capture=capture
@@ -304,6 +314,9 @@ async def archive_head(home: ArchiveHome, native_id: str, *, capture: bool = Fal
         from ._codex_archive import head
 
         return await head(home, native_id, capture=capture)
-    from ._claude_archive import head
+    if home.provider == "antigravity":
+        from ._antigravity_archive import head
+    else:
+        from ._claude_archive import head
 
     return await asyncio.to_thread(head, home, native_id, capture=capture)

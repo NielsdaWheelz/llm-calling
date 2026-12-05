@@ -393,3 +393,39 @@ adaptive item-page qualification on 2026-11-15:
   event projections are unchanged.
 - the new probes and synthetic fixture are removed after qualification. installed
   collector convergence remains a separate end-to-end acceptance check.
+
+### antigravity
+
+`ArchiveHome("antigravity", gemini_home)` selects the stock macbook store under
+`antigravity-cli`. every entry point checks the qualified 1.5.25 stock
+executable at `~/.local/bin/agy` by sha-256 and the sqlite search schema at
+revision 3. this pin identifies the reader's qualified installation. retained
+steps have no writer-version field. capabilities advertise enumeration and
+reading only.
+
+inventory enumerates `conversation_summaries` regardless of activity or depth.
+the native search header supplies archived state when present. listing leaves
+creation time unknown until a complete transcript supplies its first step time.
+the summary parent and the parent mapping must agree when both exist. parent
+metadata proves a relationship. capture of a parented, nested, named or
+non-default-source agent is unsupported pending a qualified speaker and worker
+contract. a separately launched ordinary conversation has its own native id.
+
+the source is the indexed conversation's
+`brain/<uuid>/.system_generated/logs/transcript_full.jsonl`. every complete
+step supplies a consecutive zero-based index. only a done explicit user input
+with an unambiguous request envelope or a done planner response with visible
+string content carries speech. framing consumes exactly one newline on either
+side of the request. other whitespace survives. host sections, reasoning,
+arguments and tool results have no retained body. other complete step shapes
+produce a content-free unsupported gap. the short transcript and search bodies
+cannot supply missing originals.
+
+the conversation-scoped cursor is `step:<native index>:<prefix sha256>`. the
+prefix hashes the ordered binary native digests through that index. rewriting
+an admitted projection changes the cursor at that step and its successors.
+an incomplete line, unfinished step, or a transcript behind the indexed count
+leaves a readable prefix and a pending head. an idle, stable source with the
+indexed count and a complete final line can supply a head. an archive head
+identifies a source boundary. the log supplies no verified turn linkage or
+assignment completion reason.
