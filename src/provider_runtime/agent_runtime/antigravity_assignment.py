@@ -67,11 +67,13 @@ _FINAL_CHUNK_BYTES = 32768
 
 @dataclass(frozen=True, slots=True)
 class AgyClose:
-    """The latest native Stop hook the caller recorded for this conversation."""
+    """The original execution’s Stop and, when observed, its first successor input."""
 
     fully_idle: bool
     termination_reason: str
     last_user_input_sha256: str
+    next_input_step: int | None = None
+    next_input_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +270,29 @@ def _judge(
     # Accept only the root's own execution. Queued input, a later human turn and a
     # background completion each start another execution and are never this answer.
     if any(step.execution != execution for step in steps) or len(executions) > 1:
-        return outcome("unknown", "other_execution")
+        # The host recorded this separate user invocation after the original Stop.
+        # Its native index and bytes must independently delimit the original root.
+        if not executions or close is None or close.next_input_step is None:
+            return outcome("unknown", "other_execution")
+        cut = close.next_input_step
+        if not 0 < cut < len(steps):
+            return outcome("unknown", "other_execution")
+        successor = steps[cut]
+        if not (
+            executions[0] == (_CLOSED, cut - 1, execution)
+            and all(step.execution == execution for step in steps[:cut])
+            and all(step.execution != execution for step in steps[cut:])
+            and len(executions) >= 2
+            and all(item[2] != execution for item in executions[1:])
+            and executions[1][2] == successor.execution
+            and successor.kind == _USER_INPUT
+            and successor.content is not None
+            and hashlib.sha256(successor.content).hexdigest() == close.next_input_sha256
+        ):
+            return outcome("unknown", "other_execution")
+        if not caught_up or len(events) != len(steps):
+            return outcome("pending", "close_not_flushed")
+        events, steps = events[:cut], steps[:cut]
     if not executions:
         return outcome("pending", "running")
     if executions[0][2] != execution:
@@ -321,7 +345,13 @@ def reconcile(
     return result
 
 
+class _NextInput(_Closed):
+    stepIndex: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class _CloseInput(_Closed):
+    nextInput: _NextInput | None = None
     fullyIdle: bool
     terminationReason: str = Field(min_length=1, max_length=256)
     lastUserInputSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -371,7 +401,13 @@ def _respond(request: _Request) -> dict:
             request.briefSha256,
             None
             if close is None
-            else AgyClose(close.fullyIdle, close.terminationReason, close.lastUserInputSha256),
+            else AgyClose(
+                close.fullyIdle,
+                close.terminationReason,
+                close.lastUserInputSha256,
+                close.nextInput.stepIndex if close.nextInput is not None else None,
+                close.nextInput.sha256 if close.nextInput is not None else None,
+            ),
         )
     except InvalidAgentRequest:
         return _error("rejected")
