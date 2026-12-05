@@ -48,6 +48,12 @@ _SYSTEM_MESSAGE = 101
 _GENERIC = 132
 _IDLE_NOTICE = 3
 _IDLE_PREFIX = "Subagent {} has gone idle. This was the subagent's most recent response: "
+# The transcript row of a system message, filled with its timestamp and typed body.
+_SYSTEM_FRAME = (
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the"
+    " system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message]"
+    " timestamp={} sender=system priority=MESSAGE_PRIORITY_HIGH content={}\n</SYSTEM_MESSAGE>"
+)
 _COMMON = {"source", "type", "status", "step_index", "created_at", "content"}
 _PLANNER = _COMMON | {
     "model",
@@ -268,8 +274,13 @@ def field(data: object, *path: int) -> int | bytes | None:
     return cast(int | bytes, value)
 
 
-def native_steps(root: Path, identifier: str) -> dict[int, tuple[int, bytes]]:
-    """Step types and payloads of one conversation database, from one read snapshot."""
+def native_steps(
+    root: Path, identifier: str, only: int | None = None
+) -> dict[int, tuple[int, bytes]]:
+    """Step types and payloads of one conversation database, from one read snapshot.
+
+    `only` reads a single step, so no other private payload is loaded.
+    """
     path = root / "conversations" / f"{identifier}.db"
     try:
         if path.resolve(strict=True) != path:
@@ -281,9 +292,11 @@ def native_steps(root: Path, identifier: str) -> dict[int, tuple[int, bytes]]:
             ).fetchall() != [(identifier,)]:
                 raise ArchiveError("unsupported")
             steps = {}
-            for index, kind, payload in db.execute(
-                "SELECT idx, step_type, step_payload FROM steps"
-            ):
+            query = "SELECT idx, step_type, step_payload FROM steps"
+            selected = (
+                db.execute(query) if only is None else db.execute(query + " WHERE idx = ?", (only,))
+            )
+            for index, kind, payload in selected:
                 if type(index) is not int or type(kind) is not int or type(payload) is not bytes:
                     raise ArchiveError("unsupported")
                 steps[index] = (kind, payload)
@@ -306,7 +319,7 @@ def worker(root: Path, source: Source) -> bool:
         return False
     child = source.item.native_id.encode()
     parent = (source.item.parent_native_id or "").encode()
-    kind, payload = native_steps(root, source.item.native_id).get(0, (None, b""))
+    kind, payload = native_steps(root, source.item.native_id, only=0).get(0, (None, b""))
     if kind != _SYSTEM_MESSAGE:
         return False
     call = field(payload, 114, 4, 12, 1, 3, 1)
@@ -320,8 +333,8 @@ def worker(root: Path, source: Source) -> bool:
     )
 
 
-def launch(steps: dict[int, tuple[int, bytes]], before: int, child: bytes) -> str | None:
-    """The call id of an earlier `invoke_subagent` whose typed result created `child`."""
+def launched(steps: dict[int, tuple[int, bytes]], before: int, child: bytes) -> bool:
+    """Whether an earlier `invoke_subagent` call's typed result created `child`."""
     for index in range(1, before):
         kind, payload = steps.get(index, (None, b""))
         planner, request = steps.get(index - 1, (None, b""))
@@ -332,29 +345,33 @@ def launch(steps: dict[int, tuple[int, bytes]], before: int, child: bytes) -> st
         calls = fields(response).get(7, []) if isinstance(response, bytes) else []
         if (
             isinstance(call, bytes)
+            and bool(call)
+            and call.isascii()
             and len(calls) == 1
             and field(calls[0], 1) == call
             and field(calls[0], 2) == b"invoke_subagent"
             and field(payload, 140, 2, 3, 9, 5, 1) == child
             and field(payload, 140, 2, 6, 2, 2, 1) == child
         ):
-            return call.decode()
-    return None
+            return True
+    return False
 
 
 def report(
-    steps: dict[int, tuple[int, bytes]], index: int, owner: str
-) -> tuple[str, str, str, str | None] | None:
-    """A typed idle notice from a child this conversation launched: report, child, call, id.
+    steps: dict[int, tuple[int, bytes]], index: int, owner: str, row: dict[str, object]
+) -> tuple[str, str] | None:
+    """The report and child id of a typed idle notice from a child this conversation launched.
 
     Stock writes the child's most recent response after a fixed prefix that names the
-    typed child id. Any other sender, recipient, kind or wording is not a report.
+    typed child id. Any other sender, recipient, kind or wording is not a report. The
+    transcript row must frame the same body, so the record is fixed by the transcript;
+    the database only proves who sent it.
     """
     kind, payload = steps[index]
     message = field(payload, 114, 4) if kind == _SYSTEM_MESSAGE else None
     if not isinstance(message, bytes):
         return None
-    child, body, identity = field(message, 12, 4), field(message, 4), field(message, 1)
+    child, body = field(message, 12, 4), field(message, 4)
     if (
         field(message, 3) != b"system"
         or field(message, 2) != owner.encode()
@@ -366,14 +383,19 @@ def report(
         return None
     try:
         sender = uuid(child.decode())
-        prefix = _IDLE_PREFIX.format(sender).encode()
-        text = body.removeprefix(prefix).decode() if body.startswith(prefix) else ""
+        notice = body.decode()
     except (ArchiveError, UnicodeDecodeError):
         return None
-    call = launch(steps, index, child)
-    if not text.strip() or call is None:
+    prefix = _IDLE_PREFIX.format(sender)
+    text = notice.removeprefix(prefix)
+    if (
+        not notice.startswith(prefix)
+        or not text.strip()
+        or row.get("content") != _SYSTEM_FRAME.format(row.get("created_at"), notice)
+        or not launched(steps, index, child)
+    ):
         return None
-    return text, sender, call, identity.decode() if isinstance(identity, bytes) else None
+    return text, sender
 
 
 def request_body(content: str) -> str | None:
@@ -524,12 +546,12 @@ def scan(
                             if count not in steps:
                                 raise ArchiveBoundaryUncertain()
                             try:
-                                delivered = report(steps, count, source.item.native_id)
+                                delivered = report(steps, count, source.item.native_id, row)
                             except ArchiveError:
                                 delivered = None
                             entry = occurrence(native)
                             if delivered is not None:
-                                text, sender, call, identity = delivered
+                                text, sender = delivered
                                 speech = utterance(
                                     native,
                                     conversation=source.item.native_id,
@@ -538,11 +560,9 @@ def scan(
                                     body=text,
                                     source_key=0,
                                     ordinal=0,
-                                    delivery_id=identity,
-                                    call_id=call,
                                     sender_id=sender,
                                 )
-                                evidence = ["agy.idle_notice", sender, call, identity]
+                                evidence = ["agy.idle_notice", sender]
                                 entry = occurrence(native, (speech,), evidence)
                         elif capture:
                             entry = occurrence(native)

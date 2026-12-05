@@ -11,6 +11,8 @@ no specimen and stay explicit:
 - a human message typed into a child, and a parented conversation that is not a
   worker (fork, human start). capture leaves it `unsupported`.
 - the built-in `research`, `browser` and `self` subagent types.
+- another system-message transcript frame (priority, timestamp format). the
+  report binding requires the one observed frame; any other stays a gap.
 
 a top-level named primary is captured. its launch brief keeps its exact text
 under speaker `unknown`, because no native field identifies a human or machine
