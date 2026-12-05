@@ -278,3 +278,28 @@ def test_missing_conversation_database_is_unavailable(home: ArchiveHome) -> None
     synthetic(home)
     (root(home) / "conversations" / f"{CID}.db").unlink()
     assert head_of(home) == (None, "unavailable")
+
+
+def test_idle_empty_conversation_is_complete_without_a_head(home: ArchiveHome) -> None:
+    # Both records present: a validated database with no step and no executor row, and an
+    # empty, complete transcript, under an idle summary.
+    synthetic(home, rows=0, steps=0, close=None, summary=0)
+    inventory = agy.inventory(home, with_heads=True, capture=True)
+    assert inventory.complete
+    assert head_of(home) == (None, None)
+    assert agy.head(home, CID, capture=True).head_event_id is None
+    page = agy.read(home, CID, after=None, checkpoint=None, capture=True)
+    assert isinstance(page, ArchiveCapture) and page.caught_up and page.occurrences == ()
+
+
+@pytest.mark.parametrize("damage", ["open_executor", "no_transcript", "truncated", "no_database"])
+def test_unproven_empty_conversation_stays_pending(home: ArchiveHome, damage: str) -> None:
+    synthetic(home, rows=0, steps=0, close=(1, 0) if damage == "open_executor" else None, summary=0)
+    logs = root(home) / "brain" / CID / ".system_generated/logs/transcript_full.jsonl"
+    if damage == "no_transcript":
+        logs.unlink()
+    if damage == "truncated":
+        logs.write_text('{"step_index": 0, "status": "DO')
+    if damage == "no_database":
+        (root(home) / "conversations" / f"{CID}.db").unlink()
+    assert head_of(home) == (None, "unavailable")
