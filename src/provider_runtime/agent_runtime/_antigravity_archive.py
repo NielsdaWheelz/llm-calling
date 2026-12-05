@@ -331,7 +331,8 @@ def scan(
                     if with_page and found and len(entries) < ARCHIVE_PAGE_EVENTS + 2:
                         entries.append(occurrence(native) if capture else native)
             complete &= held is None
-            if version(path.stat()) != before or rows > source.count:
+            # A held tail is outside the cut, as it may precede its summary count.
+            if version(path.stat()) != before or rows - (held is not None) > source.count:
                 raise ArchiveBoundaryUncertain()
     except OSError:
         raise ArchiveError("unavailable") from None

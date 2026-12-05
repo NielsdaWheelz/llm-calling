@@ -453,9 +453,12 @@ contract. a divergent copy or an unexpected shape is `unsupported`.
 
 `completed` requires all of: step 0 is the brief, and the archive reads it as the
 owner request with the same bytes; exactly one execution, holding every step and
-closed at the last step; a close with `fullyIdle` and `NO_TOOL_CALL` whose input
-digest names the execution's last user input; and an archive assistant text at the
-terminal step equal to the native answer. a stock send-immediately correction
+closed at the last step; only input, planner and generic run_command steps inside
+it; a close with `fullyIdle` and `NO_TOOL_CALL` whose input digest names the
+execution's last user input; an idle, caught-up transcript exactly as long as the
+database; and an archive assistant text at the terminal step equal to the native
+answer. a system message inside the execution, such as a background completion,
+or any other step kind is `unknown`. a stock send-immediately correction
 joins the execution and is reported as steering. a queued or later human turn, a
 background completion or any second execution is `unknown`. a close read after
 newer input is therefore `unknown`; the caller must reconcile promptly after the

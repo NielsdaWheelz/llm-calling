@@ -44,11 +44,16 @@ type AssignmentReason = Literal[
     "termination_unqualified",
     "close_mismatch",
     "cancelled",
+    "step_unqualified",
     "final_mismatch",
 ]
 
 _USER_INPUT = 14
 _PLANNER_RESPONSE = 15
+# Stage0 qualified only these kinds inside an execution: input, planner and the generic
+# run_command step. A system message (101) can carry a background completion into the
+# execution, and other tool families are unobserved.
+_QUALIFIED_KINDS = frozenset((_USER_INPUT, _PLANNER_RESPONSE, 132))
 _CLOSED = 4  # every sampled normal close
 _CANCELLED = 2  # the sampled ctrl-c close
 _FINAL_CHUNK_BYTES = 32768
@@ -173,6 +178,8 @@ def _snapshot(
             for index, kind, form, metadata, payload in rows:
                 if index != len(steps) or type(kind) is not int or type(form) is not int:
                     raise ArchiveError("source_conflict")
+                if not isinstance(metadata, bytes) or not isinstance(payload, bytes | None):
+                    raise ArchiveError("unsupported")
                 if len(steps) >= codec.MAX_ARCHIVE_EVENTS:
                     raise ArchiveError("event_too_large")
                 content = None
@@ -189,7 +196,7 @@ def _snapshot(
                         content = answer
                 steps.append(_Step(index, kind, _execution(_field(metadata, 12)), content))
                 digest.update(json.dumps([index, kind, form]).encode())
-                digest.update(hashlib.sha256(metadata or b"").digest())
+                digest.update(hashlib.sha256(metadata).digest())
                 digest.update(hashlib.sha256(payload or b"").digest())
             for index, data in db.execute("SELECT idx, data FROM executor_metadata ORDER BY idx"):
                 state, terminal = _field(data, 1), _field(data, 3)
@@ -206,18 +213,17 @@ def _snapshot(
     return tuple(steps), tuple(executions), digest.digest()
 
 
-def _events(home: ArchiveHome, conversation_id: str, last: int) -> list[ArchiveEvent]:
-    """Read archive occurrences 0..last, fewer when the transcript has not reached it."""
+def _events(home: ArchiveHome, conversation_id: str) -> tuple[list[ArchiveEvent], bool]:
+    """Read every archive occurrence, and whether the transcript was idle and complete."""
     events: list[ArchiveEvent] = []
     after = None
-    while len(events) <= last:
+    while True:
         page = codec.read(home, conversation_id, after=after, checkpoint=None, capture=False)
         assert isinstance(page, ArchiveRead)
         events.extend(page.events)
         if page.next is None:
-            break
+            return events, page.caught_up
         after = page.next
-    return events
 
 
 def _says(event: ArchiveEvent, role: str, content: bytes) -> bool:
@@ -240,7 +246,7 @@ def _judge(
         or hashlib.sha256(first.content or b"").hexdigest() != brief_sha256
     ):
         return AgyAssignment("unknown", "root_mismatch", None, None, (), None)
-    events = _events(home, conversation_id, 0)
+    events, caught_up = _events(home, conversation_id)
     if not events:
         return AgyAssignment("pending", "no_root_yet", None, None, (), None)
     assert first.content is not None
@@ -260,6 +266,8 @@ def _judge(
         return outcome("pending", "running")
     if executions[0][2] != execution:
         return outcome("unknown", "other_execution")
+    if any(step.kind not in _QUALIFIED_KINDS for step in steps):
+        return outcome("unknown", "step_unqualified")
     state, terminal, _ = executions[0]
     if state == _CANCELLED:
         return outcome("unknown", "cancelled")
@@ -274,8 +282,9 @@ def _judge(
     inputs = [step for step in steps if step.kind == _USER_INPUT]
     if hashlib.sha256(inputs[-1].content or b"").hexdigest() != close.last_user_input_sha256:
         return outcome("unknown", "close_mismatch")
-    events = _events(home, conversation_id, terminal)
-    if len(events) <= terminal:
+    # The transcript must be idle, complete and exactly as long as the database: a
+    # longer transcript can hold a successor the database has not recorded yet.
+    if not caught_up or len(events) != len(steps):
         return outcome("pending", "close_not_flushed")
     last = steps[terminal]
     if (
@@ -396,9 +405,11 @@ def main() -> None:
         response = _error("rejected")
     else:
         response = _respond(request)
-    sys.stdout.buffer.write(
-        json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-    )
+    output = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    if len(output) > 65536:
+        response = _error("unsupported")
+        output = json.dumps(response).encode() + b"\n"
+    sys.stdout.buffer.write(output)
     sys.exit(0 if response["ok"] else 1)
 
 

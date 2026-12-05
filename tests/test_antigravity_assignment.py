@@ -79,6 +79,8 @@ def write_store(base: Path, steps: list[dict], executions: list[tuple[int, int, 
         elif step["kind"] == "planner":
             row |= {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": step["text"]}
             row |= {"thinking": "withheld", "model": "m"}
+        elif step["kind"] == "system":
+            row |= {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "task finished"}
         else:
             row |= {"source": "MODEL", "type": "GENERIC", "content": "tool output"}
         rows.append(json.dumps(row) + "\n")
@@ -127,6 +129,8 @@ def write_store(base: Path, steps: list[dict], executions: list[tuple[int, int, 
                 kind = 15
                 copy = step["copy"] if step["copy"] is not None else step["text"]
                 payload = pb((1, kind), (20, pb((1, step["text"]), (8, copy))))
+            elif step["kind"] == "system":
+                kind, payload = 101, pb((1, 101))
             else:
                 kind, payload = 132, pb((1, 132))
             db.execute(
@@ -365,3 +369,75 @@ def test_cli_offset_past_final_is_rejected(home: ArchiveHome) -> None:
         "finalOffset": 3,
     }
     assert run_cli(home, request) == (1, {"ok": False, "error": {"code": "rejected"}})
+
+
+def system(execution: str = ROOT) -> dict:
+    return {"kind": "system", "execution": execution}
+
+
+def summary(home: ArchiveHome, **values: object) -> None:
+    path = home.state_root / "antigravity-cli" / "conversation_summaries.db"
+    with closing(sqlite3.connect(path)) as db:
+        for column, value in values.items():
+            db.execute(f"UPDATE conversation_summaries SET {column} = ?", (value,))
+        db.commit()
+
+
+def test_transcript_ahead_of_database_is_not_final(home: ArchiveHome) -> None:
+    # The database still shows the interim reply as terminal; the transcript has more.
+    write_store(home.state_root, [*ASSIGNMENT, system(OTHER), planner("real", OTHER)], [])
+    transcript = home.state_root / "antigravity-cli" / "brain" / CID / ".system_generated/logs"
+    full = (transcript / "transcript_full.jsonl").read_text()
+    write_store(home.state_root, ASSIGNMENT, [(4, 3, ROOT)])
+    (transcript / "transcript_full.jsonl").write_text(full)
+    summary(home, step_count=6)
+    result = reconcile(home, CID, sha(BRIEF), close())
+    assert (result.state, result.reason, result.final) == ("pending", "close_not_flushed", None)
+
+
+def test_busy_summary_is_not_a_close(home: ArchiveHome) -> None:
+    write_store(home.state_root, ASSIGNMENT, [(4, 3, ROOT)])
+    summary(home, not_fully_idle=1)
+    assert reconcile(home, CID, sha(BRIEF), close()).reason == "close_not_flushed"
+
+
+def test_system_message_inside_the_execution_is_unqualified(home: ArchiveHome) -> None:
+    steps = [user(BRIEF), planner("x"), tool(status="RUNNING"), system(), planner(ANSWER)]
+    write_store(home.state_root, steps, [(4, 4, ROOT)])
+    result = reconcile(home, CID, sha(BRIEF), close())
+    assert (result.state, result.reason, result.final) == ("unknown", "step_unqualified", None)
+
+
+def test_unfinished_tail_ahead_of_summary_keeps_a_readable_prefix(home: ArchiveHome) -> None:
+    write_store(home.state_root, [user(BRIEF), planner("x"), tool(status="RUNNING")], [])
+    summary(home, step_count=2)
+    page = _antigravity_archive.read(home, CID, after=None, checkpoint=None, capture=False)
+    assert isinstance(page, ArchiveRead) and len(page.events) == 2
+
+
+def test_non_blob_payload_is_unsupported(home: ArchiveHome) -> None:
+    write_store(home.state_root, ASSIGNMENT, [(4, 3, ROOT)])
+    path = home.state_root / "antigravity-cli" / "conversations" / f"{CID}.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("UPDATE steps SET step_payload = 'text' WHERE idx = 2")
+        db.commit()
+    with pytest.raises(ArchiveError) as error:
+        reconcile(home, CID, sha(BRIEF), close())
+    assert error.value.code == "unsupported"
+
+
+def test_cli_output_stays_within_its_envelope(home: ArchiveHome) -> None:
+    steps = [user(BRIEF)] + [user(f"s{i}") for i in range(5000)] + [planner("x" * 40000)]
+    write_store(home.state_root, steps, [(4, len(steps) - 1, ROOT)])
+    close_fields = {
+        "fullyIdle": True,
+        "terminationReason": "NO_TOOL_CALL",
+        "lastUserInputSha256": sha("s4999"),
+    }
+    request = {
+        "home": str(home.state_root),
+        "conversationId": CID,
+        "briefSha256": sha(BRIEF),
+        "close": close_fields,
+    }
+    assert run_cli(home, request) == (1, {"ok": False, "error": {"code": "unsupported"}})
