@@ -259,7 +259,8 @@ def _judge(
     assert first.content is not None
     # Both native copies already equal the brief. The transcript must also say it, as
     # owner speech or, for a named primary, as text of an unattributed speaker.
-    if not _says(events[0], "unknown" if source.named else "owner", first.content):
+    input_role = "unknown" if source.named else "owner"
+    if not _says(events[0], input_role, first.content):
         return AgyAssignment("unknown", "root_mismatch", None, None, (), None)
     execution = first.execution
     root = AgyStep(0, events[0].native_event_id, first.content)
@@ -269,6 +270,7 @@ def _judge(
 
     # Accept only the root's own execution. Queued input, a later human turn and a
     # background completion each start another execution and are never this answer.
+    original_flushed = caught_up and len(events) == len(steps)
     if any(step.execution != execution for step in steps) or len(executions) > 1:
         # The host recorded this separate user invocation after the original Stop.
         # Its native index and bytes must independently delimit the original root.
@@ -290,8 +292,13 @@ def _judge(
             and hashlib.sha256(successor.content).hexdigest() == close.next_input_sha256
         ):
             return outcome("unknown", "other_execution")
-        if not caught_up or len(events) != len(steps):
+        if len(events) <= cut:
             return outcome("pending", "close_not_flushed")
+        if not _says(events[cut], input_role, successor.content):
+            return outcome("unknown", "other_execution")
+        # The matching successor occurrence proves the original transcript prefix
+        # has flushed, independently of work still open beyond that boundary.
+        original_flushed = True
         events, steps = events[:cut], steps[:cut]
     if not executions:
         return outcome("pending", "running")
@@ -311,9 +318,7 @@ def _judge(
     inputs = [step for step in steps if step.kind == _USER_INPUT]
     if hashlib.sha256(inputs[-1].content or b"").hexdigest() != close.last_user_input_sha256:
         return outcome("unknown", "close_mismatch")
-    # The transcript must be idle, complete and exactly as long as the database: a
-    # longer transcript can hold a successor the database has not recorded yet.
-    if not caught_up or len(events) != len(steps):
+    if not original_flushed:
         return outcome("pending", "close_not_flushed")
     if not _observed_tools(steps, terminal):
         return outcome("unknown", "step_unqualified")

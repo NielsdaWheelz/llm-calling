@@ -336,12 +336,17 @@ def native_count(root: Path, identifier: str) -> tuple[int, bool]:
             return 0, executor is None
         if (first, last) != (0, count - 1):
             raise ArchiveError("source_conflict")
-        (metadata,) = db.execute("SELECT metadata FROM steps WHERE idx = ?", (last,)).fetchone()
         if executor is None:
             return count, False
+        kind, status, metadata = db.execute(
+            "SELECT step_type, status, metadata FROM steps WHERE idx = ?", (last,)
+        ).fetchone()
+        state = field(executor[0], 1)
+        # Stock's TERMINAL_CUSTOM_HOOK before invocation ends on a DONE USER_INPUT.
+        closed = state in _CLOSES or (state, kind, status) == (9, 14, 3)
         execution = field(executor[0], 9)
         return count, (
-            field(executor[0], 1) in _CLOSES
+            closed
             and field(executor[0], 3) == last
             and isinstance(execution, bytes)
             and bool(execution)

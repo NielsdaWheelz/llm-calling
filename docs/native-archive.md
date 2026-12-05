@@ -472,8 +472,10 @@ the step count comes from `conversations/<uuid>.db`, the native step store:
 derived and is never read. on 2026-12-05 stock rewrote it below the native steps
 (6 to 3, 4 to 0) under unchanged transcripts and databases, which stalled capture.
 the database's last execution is closed when its highest `executor_metadata`
-row has `data.1` 4 (close) or 2 (cancel), `data.3` = the last step, and `data.9`
-= that step's `metadata.12`. only that step's metadata and that row are decoded.
+row names the last step in `data.3` and that step's execution (`metadata.12`) in
+`data.9`. qualified terminal states in `data.1` are 4 (close), 2 (cancel), and
+9 on a completed user-input step (`step_type=14`, `status=3`). stock emitted
+`TERMINAL_CUSTOM_HOOK` for the latter when it refused a subsequent invocation.
 a database with no step and no executor row is closed and empty: with a present,
 empty transcript and an idle summary the conversation is complete with no head,
 as before. no step with any executor row stays pending.
@@ -492,8 +494,8 @@ assignment completion reason.
 `antigravity_assignment.reconcile` and its console script
 `provider-runtime-agy-assignment` answer one question for skid: did the fresh
 conversation it launched with a claimed brief finish with an exact native answer?
-one json request carries the home, conversation id, brief digest, the latest
-recorded `Stop` hook fields and a byte offset into the final. the response is
+one json request carries the home, conversation id, brief digest, the original
+execution's `Stop` hook, any witnessed next user invocation, and a byte offset into the final. the response is
 `pending`, `completed` or `unknown` with a closed reason set. the final is returned
 as base64 pages of at most 32 KiB with its digest and archive occurrence id.
 
@@ -511,7 +513,7 @@ contract. a divergent copy or an unexpected shape is `unsupported`.
 - step 0 is the brief. the archive reads it with the same bytes, as the owner
   request of an ordinary conversation, or as text of an `unknown` speaker under a
   named primary.
-- exactly one execution, holding every step and closed at the last step.
+- the original execution owns every step through its terminal step.
 - between root and final, only send-immediately input, or a planner naming exactly
   one call (`step_payload.20.7.2`) to `run_command` or `read_file`, followed by its
   generic (`132`) result. that result is either done (status 3, no background task)
@@ -519,15 +521,19 @@ contract. a divergent copy or an unexpected shape is `unsupported`.
   `tool call denied by pre-tool hook`).
 - a close with `fullyIdle` and `NO_TOOL_CALL` whose input digest names the
   execution's last user input.
-- an idle, caught-up transcript exactly as long as the database.
+- an idle, caught-up transcript matching the database length, or a verified
+  boundary between the original execution and a later invocation as described below.
 - a final planner with no tool call, whose archive assistant text equals the
   native answer.
 
 a hook denial is host policy. a human refusal of a native permission was never
 observed, so it matches neither outcome and is `unknown`. so are other tools,
 several calls in one response, system messages such as a background completion,
-and background tasks. a stock send-immediately correction
-joins the execution and is reported as steering. a queued or later human turn, a
-background completion or any second execution is `unknown`. a close read after
-newer input is therefore `unknown`; the caller must reconcile promptly after the
-hook and seal on the first `completed`.
+and background tasks. a stock send-immediately correction joins the execution
+and is reported as steering. after the original stop, a denied successor
+invocation identifies a possible boundary by its user-step index and digest.
+the native database must close the original execution immediately before that
+step and assign every subsequent step to another execution. the transcript must
+show that exact successor request at that index. then the reader can seal the
+original final even while later work remains open. an unverified second
+execution stays `unknown`; an incomplete transcript stays pending.
