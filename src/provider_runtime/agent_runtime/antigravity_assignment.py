@@ -26,6 +26,8 @@ from uuid import UUID
 from pydantic import Field, ValidationError, field_validator
 
 from . import _antigravity_archive as codec
+from ._antigravity_archive import field as _field
+from ._antigravity_archive import fields as _fields
 from .archive import ArchiveError, ArchiveEvent, ArchiveHome, ArchiveRead
 from .errors import InvalidAgentRequest
 from .native_control_cli import _Closed, _reject_constant, _unique_object
@@ -98,56 +100,6 @@ class _Step:
     # planner: its one tool name, "" for no call, None otherwise.
     # generic: "done" or "hook_denied" when observed, otherwise None.
     detail: str | None
-
-
-def _fields(data: object) -> dict[int, list[int | bytes]]:
-    """Decode one protobuf message level. Groups and malformed input are unsupported."""
-    if not isinstance(data, bytes):
-        raise ArchiveError("unsupported")
-    result: dict[int, list[int | bytes]] = {}
-    offset = 0
-
-    def varint() -> int:
-        nonlocal offset
-        value = 0
-        for shift in range(0, 64, 7):
-            if offset >= len(data):
-                break
-            byte = data[offset]
-            offset += 1
-            value |= (byte & 127) << shift
-            if byte < 128:
-                return value
-        raise ArchiveError("unsupported")
-
-    while offset < len(data):
-        tag = varint()
-        number, wire = tag >> 3, tag & 7
-        if wire == 0:
-            value: int | bytes = varint()
-        elif wire in (1, 2, 5):
-            size = {1: 8, 5: 4}.get(wire) or varint()
-            value, offset = data[offset : offset + size], offset + size
-            if offset > len(data):
-                raise ArchiveError("unsupported")
-        else:
-            raise ArchiveError("unsupported")
-        if number == 0:
-            raise ArchiveError("unsupported")
-        result.setdefault(number, []).append(value)
-    return result
-
-
-def _field(data: object, *path: int) -> int | bytes | None:
-    """Follow a path of singular fields; absence or repetition yields None."""
-    value: object = data
-    for number in path:
-        values = _fields(value).get(number, [])
-        if len(values) != 1:
-            return None
-        value = values[0]
-    assert isinstance(value, int | bytes)
-    return value
 
 
 def _execution(value: int | bytes | None) -> str:

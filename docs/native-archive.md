@@ -407,9 +407,33 @@ inventory enumerates `conversation_summaries` regardless of activity or depth.
 the native search header supplies archived state when present. listing leaves
 creation time unknown until a complete transcript supplies its first step time.
 the summary parent and the parent mapping must agree when both exist. parent
-metadata proves a relationship. capture of a parented, nested or
-non-default-source agent is unsupported pending a qualified speaker and worker
-contract. a separately launched ordinary conversation has its own native id.
+metadata proves a relationship. a separately launched ordinary conversation has
+its own native id.
+
+a private worker is a parented, nested, default-source conversation whose first
+database step is its parent's typed agent message to it. on 1.5.25 that step
+is a `101` system message with `114.3 = agent_message`, recipient `114.4.2` =
+the child, sender `114.4.3` = the parent, and the parent's invoking call at
+`114.4.12.1` (parent `.1`, call id `.3.1`). capture inventory marks such a child
+`worker=True` with no head, and capture refuses it. any other parented, nested
+or non-default-source conversation stays `unsupported`. that includes a fork, a
+human-started child, or one whose database is unreadable.
+
+a worker's report reaches the admitted parent as a typed idle notice: a `101`
+step whose message (`114.4`) has sender `system`, recipient and `12.6` = the
+parent, child `12.4` and kind `12.5 = 3`. its body `114.4.4` is the stock prefix
+`Subagent <child> has gone idle. This was the subagent's most recent response: `
+followed by the report. it counts only when an earlier planner called
+`invoke_subagent` once and its generic result step (`5.4.1` = that call, `140.2.3.9.5.1`
+= `140.2.6.2.2.1` = the child) created that child. capture then keeps exactly one
+`peer` text record with a `report` delivery attributed to the child (`sender_id`),
+the call (`call_id`) and the message id (`delivery_id`). read keeps the native
+step as a content-free gap. any other notice, sender, prefix or an empty report
+is a gap. a transcript system message ahead of its database row is retried
+(boundary uncertain), never a gap that might later change. the
+specimen reports equal the child's own final planner text. a message the child
+sends itself (`send_message`), a failed or killed child, and a human message into
+a child have no specimen and are not reports.
 a top-level conversation (no parent, depth zero, default source) may run a named
 primary agent, such as skid's `skid-file-research`. its launch brief at step 0 keeps
 its exact text with speaker `unknown`. the native role says only that it entered as

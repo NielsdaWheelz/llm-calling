@@ -1,19 +1,22 @@
-# antigravity child capture
+# antigravity child capture beyond the idle report
 
-the qualified 1.5.25 ordinary transcript establishes two speech selectors and
-six indexed occurrences. its summary has depth zero, empty source and agent
-name, and no parent. the parent columns can identify a related conversation,
-but the available native fixture does not distinguish human child input from
-private-worker instructions or identify a report delivered to its parent.
-capture therefore leaves a parented, nested or non-default source pending with
-`unsupported`. inventory retains its identity and observed parent. a top-level
-named primary is captured. its launch brief keeps its exact text under speaker
-`unknown`, because no native field identifies a human or machine author. its later
-inputs stay gaps until a specimen qualifies their speaker. a caller-attributed
-(`peer`) brief would need a trusted receipt that matches input, conversation and
-occurrence. none is read here.
+one fresh 1.5.25 specimen qualifies a private worker and its idle-notice report
+(`docs/native-archive.md`): parent `bc525ee2-ce3d-4caf-9177-4c8483186ba9`, child
+`003cee3c-5706-463f-aca9-29f64ac9586e`, both synthetic. other child shapes have
+no specimen and stay explicit:
 
-qualification needs explicitly shared native child and parent specimens.
-verify the ordinary or worker classification, each speaker, and the native
-identity of any delivered report. reopen the report in the admitted parent
-and demonstrate that private worker text stays out of memory.
+- a report the child sends with its own `send_message` (denied in the specimen).
+  its typed sender and wording are unknown, so the parent keeps a gap.
+- a failed, killed or still-running child, several children, and depth above one.
+- a human message typed into a child, and a parented conversation that is not a
+  worker (fork, human start). capture leaves it `unsupported`.
+- the built-in `research`, `browser` and `self` subagent types.
+
+a top-level named primary is captured. its launch brief keeps its exact text
+under speaker `unknown`, because no native field identifies a human or machine
+author. its later inputs stay gaps until a specimen qualifies their speaker. a
+caller-attributed (`peer`) brief would need a trusted receipt matching input,
+conversation and occurrence. none is read here.
+
+**resolved when** each listed shape has a synthetic specimen that pins its typed
+sender, recipient and wording, or is shown impossible on the pinned binary.

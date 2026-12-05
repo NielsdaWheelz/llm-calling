@@ -23,6 +23,7 @@ from ._archive_codec import (
     select,
     string,
     timestamp,
+    utterance,
 )
 from .archive import (
     ArchiveBoundaryUncertain,
@@ -41,6 +42,12 @@ from .archive import (
 )
 
 _STOCK_SHA256 = "da2e790b0ee453a3ad5f2325afacc88d9fc1ff3136e377113ab2edaf15c3edb5"
+# Native step types and the subagent idle notice, as observed on 1.5.25.
+_PLANNER_RESPONSE = 15
+_SYSTEM_MESSAGE = 101
+_GENERIC = 132
+_IDLE_NOTICE = 3
+_IDLE_PREFIX = "Subagent {} has gone idle. This was the subagent's most recent response: "
 _COMMON = {"source", "type", "status", "step_index", "created_at", "content"}
 _PLANNER = _COMMON | {
     "model",
@@ -93,6 +100,8 @@ class Source:
     # Unparented, undelegated and from the default source. Only a top-level
     # conversation has a qualified owner.
     top_level: bool
+    # Parented, delegated and from the default source: a candidate private worker.
+    child: bool
     # A top-level conversation running a named primary agent. Only its launch brief
     # is retained, as text of an unattributed speaker: a human or a caller's machine
     # may have written it. A later input may come from someone else and is withheld.
@@ -171,6 +180,7 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
                     count,
                     status == "CASCADE_RUN_STATUS_IDLE" and not busy,
                     top_level,
+                    bool(parent) and depth > 0 and plain == 1,
                     unnamed != 1,
                 )
                 if len(result) > MAX_ARCHIVE_EVENTS:
@@ -206,7 +216,164 @@ def sources(root: Path, identifier: str | None = None) -> dict[str, Source]:
 def capabilities(home: ArchiveHome) -> ArchiveCapabilities:
     # An indexed row is optional. The exact binary and metadata schema are required.
     sources(store(home), "")
-    return ArchiveCapabilities("1.5.25", True, True, False, False, False)
+    return ArchiveCapabilities("1.5.25", True, True, False, False, True)
+
+
+def fields(data: object) -> dict[int, list[int | bytes]]:
+    """Decode one protobuf message level. Groups and malformed input are unsupported."""
+    if not isinstance(data, bytes):
+        raise ArchiveError("unsupported")
+    result: dict[int, list[int | bytes]] = {}
+    offset = 0
+
+    def varint() -> int:
+        nonlocal offset
+        value = 0
+        for shift in range(0, 64, 7):
+            if offset >= len(data):
+                break
+            byte = data[offset]
+            offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ArchiveError("unsupported")
+
+    while offset < len(data):
+        tag = varint()
+        number, wire = tag >> 3, tag & 7
+        if wire == 0:
+            value: int | bytes = varint()
+        elif wire in (1, 2, 5):
+            size = {1: 8, 5: 4}.get(wire) or varint()
+            value, offset = data[offset : offset + size], offset + size
+            if offset > len(data):
+                raise ArchiveError("unsupported")
+        else:
+            raise ArchiveError("unsupported")
+        if number == 0:
+            raise ArchiveError("unsupported")
+        result.setdefault(number, []).append(value)
+    return result
+
+
+def field(data: object, *path: int) -> int | bytes | None:
+    """Follow a path of singular fields; absence or repetition yields None."""
+    value: object = data
+    for number in path:
+        values = fields(value).get(number, [])
+        if len(values) != 1:
+            return None
+        value = values[0]
+    return cast(int | bytes, value)
+
+
+def native_steps(root: Path, identifier: str) -> dict[int, tuple[int, bytes]]:
+    """Step types and payloads of one conversation database, from one read snapshot."""
+    path = root / "conversations" / f"{identifier}.db"
+    try:
+        if path.resolve(strict=True) != path:
+            raise ArchiveError("source_conflict")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA user_version").fetchone() != (1,) or db.execute(
+                "SELECT cascade_id FROM trajectory_meta"
+            ).fetchall() != [(identifier,)]:
+                raise ArchiveError("unsupported")
+            steps = {}
+            for index, kind, payload in db.execute(
+                "SELECT idx, step_type, step_payload FROM steps"
+            ):
+                if type(index) is not int or type(kind) is not int or type(payload) is not bytes:
+                    raise ArchiveError("unsupported")
+                steps[index] = (kind, payload)
+            return steps
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_ERROR:
+            raise ArchiveError("unsupported") from None
+        raise ArchiveError("unavailable") from None
+    except (OSError, sqlite3.DatabaseError):
+        raise ArchiveError("unavailable") from None
+
+
+def worker(root: Path, source: Source) -> bool:
+    """A child whose first native step is its parent's typed agent message to it.
+
+    On 1.5.25 `invoke_subagent` starts the child with that message; it carries the
+    parent's invoking call. A human-started or forked conversation has no such origin.
+    """
+    if not source.child:
+        return False
+    child = source.item.native_id.encode()
+    parent = (source.item.parent_native_id or "").encode()
+    kind, payload = native_steps(root, source.item.native_id).get(0, (None, b""))
+    if kind != _SYSTEM_MESSAGE:
+        return False
+    call = field(payload, 114, 4, 12, 1, 3, 1)
+    return (
+        field(payload, 114, 3) == b"agent_message"
+        and field(payload, 114, 4, 2) == child
+        and field(payload, 114, 4, 3) == parent
+        and field(payload, 114, 4, 12, 1, 1) == parent
+        and isinstance(call, bytes)
+        and bool(call)
+    )
+
+
+def launch(steps: dict[int, tuple[int, bytes]], before: int, child: bytes) -> str | None:
+    """The call id of an earlier `invoke_subagent` whose typed result created `child`."""
+    for index in range(1, before):
+        kind, payload = steps.get(index, (None, b""))
+        planner, request = steps.get(index - 1, (None, b""))
+        if kind != _GENERIC or planner != _PLANNER_RESPONSE:
+            continue
+        call = field(payload, 5, 4, 1)
+        response = field(request, 20)
+        calls = fields(response).get(7, []) if isinstance(response, bytes) else []
+        if (
+            isinstance(call, bytes)
+            and len(calls) == 1
+            and field(calls[0], 1) == call
+            and field(calls[0], 2) == b"invoke_subagent"
+            and field(payload, 140, 2, 3, 9, 5, 1) == child
+            and field(payload, 140, 2, 6, 2, 2, 1) == child
+        ):
+            return call.decode()
+    return None
+
+
+def report(
+    steps: dict[int, tuple[int, bytes]], index: int, owner: str
+) -> tuple[str, str, str, str | None] | None:
+    """A typed idle notice from a child this conversation launched: report, child, call, id.
+
+    Stock writes the child's most recent response after a fixed prefix that names the
+    typed child id. Any other sender, recipient, kind or wording is not a report.
+    """
+    kind, payload = steps[index]
+    message = field(payload, 114, 4) if kind == _SYSTEM_MESSAGE else None
+    if not isinstance(message, bytes):
+        return None
+    child, body, identity = field(message, 12, 4), field(message, 4), field(message, 1)
+    if (
+        field(message, 3) != b"system"
+        or field(message, 2) != owner.encode()
+        or field(message, 12, 5) != _IDLE_NOTICE
+        or field(message, 12, 6) != owner.encode()
+        or not isinstance(child, bytes)
+        or not isinstance(body, bytes)
+    ):
+        return None
+    try:
+        sender = uuid(child.decode())
+        prefix = _IDLE_PREFIX.format(sender).encode()
+        text = body.removeprefix(prefix).decode() if body.startswith(prefix) else ""
+    except (ArchiveError, UnicodeDecodeError):
+        return None
+    call = launch(steps, index, child)
+    if not text.strip() or call is None:
+        return None
+    return text, sender, call, identity.decode() if isinstance(identity, bytes) else None
 
 
 def request_body(content: str) -> str | None:
@@ -301,6 +468,7 @@ def scan(
     head = created = None
     complete = source.idle
     held: dict[str, object] | None = None
+    steps: dict[int, tuple[int, bytes]] | None = None
     try:
         if path.resolve(strict=True) != path:
             raise ArchiveError("source_conflict")
@@ -342,10 +510,44 @@ def scan(
                     native = replace(native, native_event_id=head)
                     if count == 0:
                         created = native.occurred_at
-                    count += 1
                     found |= head == boundary
                     if with_page and found and len(entries) < ARCHIVE_PAGE_EVENTS + 2:
-                        entries.append(occurrence(native) if capture else native)
+                        entry: ArchiveEntry = native
+                        if capture and (row.get("source"), row.get("type"), row.get("status")) == (
+                            "SYSTEM",
+                            "SYSTEM_MESSAGE",
+                            "DONE",
+                        ):
+                            # Only the typed database says who sent a system message.
+                            if steps is None:
+                                steps = native_steps(root, source.item.native_id)
+                            if count not in steps:
+                                raise ArchiveBoundaryUncertain()
+                            try:
+                                delivered = report(steps, count, source.item.native_id)
+                            except ArchiveError:
+                                delivered = None
+                            entry = occurrence(native)
+                            if delivered is not None:
+                                text, sender, call, identity = delivered
+                                speech = utterance(
+                                    native,
+                                    conversation=source.item.native_id,
+                                    role="peer",
+                                    kind="report",
+                                    body=text,
+                                    source_key=0,
+                                    ordinal=0,
+                                    delivery_id=identity,
+                                    call_id=call,
+                                    sender_id=sender,
+                                )
+                                evidence = ["agy.idle_notice", sender, call, identity]
+                                entry = occurrence(native, (speech,), evidence)
+                        elif capture:
+                            entry = occurrence(native)
+                        entries.append(entry)
+                    count += 1
             complete &= held is None
             # A held tail is outside the cut, as it may precede its summary count.
             if version(path.stat()) != before or rows - (held is not None) > source.count:
@@ -378,7 +580,15 @@ def inventory(home: ArchiveHome, *, with_heads: bool, capture: bool) -> ArchiveI
     versions = {}
     for source in before.values():
         item = source.item
-        if with_heads:
+        proof: ArchiveErrorCode | None = None
+        if capture and source.child:
+            try:
+                item = replace(item, worker=worker(root, source))
+            except ArchiveError as error:
+                proof = cast(ArchiveErrorCode, error.code)
+        if with_heads and proof is not None:
+            item = replace(item, head_error=proof)
+        elif with_heads and not item.worker:
             try:
                 result = scan(root, source, capture=capture, with_page=False)
                 if not result.complete:

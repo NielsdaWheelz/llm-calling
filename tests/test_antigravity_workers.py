@@ -6,6 +6,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -235,7 +236,7 @@ def test_parent_retains_only_the_attributed_report(home: ArchiveHome) -> None:
         {"body": PREFIX.format(CHILD)},
     ],
 )
-def test_unproven_notice_stays_a_gap(home: ArchiveHome, case: dict[str, str]) -> None:
+def test_unproven_notice_stays_a_gap(home: ArchiveHome, case: dict[str, Any]) -> None:
     family(home, **case)
     carrier = capture(home, PARENT).occurrences[4]
     assert [(r.role, r.kind) for r in carrier.records] == [("unknown", "gap")]
