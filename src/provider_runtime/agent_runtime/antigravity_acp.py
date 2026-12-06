@@ -71,6 +71,20 @@ class AcpPermission:
     tool_call: dict[str, object]
     options: tuple[AcpPermissionOption, ...]
 
+    @property
+    def pending_mcp_tool(self) -> str | None:
+        """The stock-qualified MCP name of a pending native tool occurrence."""
+        match self.tool_call:
+            case {
+                "sessionUpdate": "tool_call",
+                "status": "pending",
+                "kind": "other",
+                "toolCallId": str(call_id),
+                "name": str(name),
+            } if call_id and name.startswith("mcp_"):
+                return name
+        return None
+
 
 type _Update = Callable[[str, dict[str, object]], Awaitable[None]]
 type _Choose = Callable[[AcpPermission], Awaitable[str | None]]
