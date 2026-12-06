@@ -486,11 +486,10 @@ async def open_or_resume(
                 if state.get("sessionId", session_id) != session_id:
                     raise AcpError("Antigravity CLI resumed the wrong native session")
                 peer._session_id = session_id
-            if (
-                launch.expected_tier is not None
-                and _antigravity_meta(state).get("tier") != launch.expected_tier
-            ):
-                raise AcpError("Antigravity CLI did not report the enrolled tier")
+            if launch.expected_tier is not None:
+                tier = _object(_antigravity_meta(state).get("tier"))
+                if _string(tier.get("id")) != launch.expected_tier:
+                    raise AcpError("Antigravity CLI did not report the enrolled tier")
             for category, expected in (
                 ("model", selection.model),
                 ("thought_level", selection.effort),
