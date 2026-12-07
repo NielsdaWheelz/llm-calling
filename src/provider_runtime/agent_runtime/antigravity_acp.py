@@ -71,6 +71,20 @@ class AcpPermission:
     tool_call: dict[str, object]
     options: tuple[AcpPermissionOption, ...]
 
+    @property
+    def pending_mcp_tool(self) -> str | None:
+        """The stock-qualified MCP name of a pending native tool occurrence."""
+        match self.tool_call:
+            case {
+                "sessionUpdate": "tool_call",
+                "status": "pending",
+                "kind": "other",
+                "toolCallId": str(call_id),
+                "name": str(name),
+            } if call_id and name.startswith("mcp_"):
+                return name
+        return None
+
 
 type _Update = Callable[[str, dict[str, object]], Awaitable[None]]
 type _Choose = Callable[[AcpPermission], Awaitable[str | None]]
@@ -486,11 +500,10 @@ async def open_or_resume(
                 if state.get("sessionId", session_id) != session_id:
                     raise AcpError("Antigravity CLI resumed the wrong native session")
                 peer._session_id = session_id
-            if (
-                launch.expected_tier is not None
-                and _antigravity_meta(state).get("tier") != launch.expected_tier
-            ):
-                raise AcpError("Antigravity CLI did not report the enrolled tier")
+            if launch.expected_tier is not None:
+                tier = _object(_antigravity_meta(state).get("tier"))
+                if _string(tier.get("id")) != launch.expected_tier:
+                    raise AcpError("Antigravity CLI did not report the enrolled tier")
             for category, expected in (
                 ("model", selection.model),
                 ("thought_level", selection.effort),

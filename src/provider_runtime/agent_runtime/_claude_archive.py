@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import cast
 
 from ._archive_codec import (
     MAX_ARCHIVE_EVENTS,
     ArchiveEntry,
-    bounded,
     canonical,
     confirm_missing,
     event,
@@ -20,6 +18,7 @@ from ._archive_codec import (
     memory_attributes,
     object_value,
     occurrence,
+    record,
     select,
     string,
     text,
@@ -43,7 +42,6 @@ from .archive import (
     ArchiveRead,
 )
 
-MAX_ARCHIVE_RECORD_BYTES = 16 * 1024 * 1024
 MAX_TOOL_RESULT_PROJECTION_BYTES = 8 * 1024 * 1024
 
 # These records describe native UI/provider bookkeeping. They are not conversation
@@ -87,20 +85,6 @@ class Transcript:
     parent: str | None
     workflow: bool
     agent_id: str | None
-
-
-def record(stream: BinaryIO) -> dict[str, object] | None:
-    line = stream.readline(MAX_ARCHIVE_RECORD_BYTES + 1)
-    if len(line) > MAX_ARCHIVE_RECORD_BYTES:
-        raise ArchiveError("event_too_large")
-    if not line.endswith(b"\n"):
-        return None
-    try:
-        native = object_value(json.loads(line))
-    except (ValueError, UnicodeError):
-        raise ArchiveError("unsupported") from None
-    bounded(native, max_bytes=MAX_ARCHIVE_RECORD_BYTES)
-    return native
 
 
 def bookkeeping(

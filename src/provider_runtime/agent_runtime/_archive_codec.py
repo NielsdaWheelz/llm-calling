@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Literal, cast, overload
+from typing import BinaryIO, Literal, cast, overload
 from uuid import UUID
 
 from ._limits import (
@@ -27,6 +27,7 @@ from .archive import (
 
 MAX_ARCHIVE_EVENTS = 100_000
 ARCHIVE_PAGE_EVENTS = 100
+MAX_ARCHIVE_RECORD_BYTES = 16 * 1024 * 1024
 
 type ArchiveEntry = ArchiveEvent | ArchiveOccurrence
 
@@ -92,6 +93,20 @@ def bounded(value: object, *, max_bytes: int = _MAX_MESSAGE_BYTES) -> None:
         bounded_payload_size(value, max_bytes, max_items=_MAX_MESSAGE_ITEMS)
     except (OutputLimitExceeded, UnicodeError):
         raise ArchiveError("event_too_large") from None
+
+
+def record(stream: BinaryIO) -> dict[str, object] | None:
+    line = stream.readline(MAX_ARCHIVE_RECORD_BYTES + 1)
+    if len(line) > MAX_ARCHIVE_RECORD_BYTES:
+        raise ArchiveError("event_too_large")
+    if not line.endswith(b"\n"):
+        return None
+    try:
+        native = object_value(json.loads(line))
+    except (ValueError, UnicodeError, RecursionError):
+        raise ArchiveError("unsupported") from None
+    bounded(native, max_bytes=MAX_ARCHIVE_RECORD_BYTES)
+    return native
 
 
 def event(

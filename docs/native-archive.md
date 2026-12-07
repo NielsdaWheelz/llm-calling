@@ -393,3 +393,149 @@ adaptive item-page qualification on 2026-11-15:
   event projections are unchanged.
 - the new probes and synthetic fixture are removed after qualification. installed
   collector convergence remains a separate end-to-end acceptance check.
+
+### antigravity
+
+`ArchiveHome("antigravity", gemini_home)` selects the stock macbook store under
+`antigravity-cli`. every entry point checks the qualified 1.5.25 stock
+executable at `~/.local/bin/agy` by sha-256 and the sqlite search schema at
+revision 3. this pin identifies the reader's qualified installation. retained
+steps have no writer-version field. capabilities advertise enumeration and
+reading only.
+
+inventory enumerates `conversation_summaries` regardless of activity or depth.
+that index owns enumeration, parentage and idle status, not the step count.
+the native search header supplies archived state when present. listing leaves
+creation time unknown until a complete transcript supplies its first step time.
+the summary parent and the parent mapping must agree when both exist. parent
+metadata proves a relationship. a separately launched ordinary conversation has
+its own native id.
+
+a private worker is a parented, nested, default-source conversation whose first
+database step is its parent's typed agent message to it. on 1.5.25 that step
+is a `101` system message with `114.3 = agent_message`, recipient `114.4.2` =
+the child, sender `114.4.3` = the parent, and the parent's invoking call at
+`114.4.12.1` (parent `.1`, call id `.3.1`). the check reads only that step, so no
+other private payload is loaded. capture inventory marks such a child
+`worker=True` with no head, and capture refuses it. any other parented, nested
+or non-default-source conversation stays `unsupported`. that includes a fork, a
+human-started child, or one whose database is unreadable.
+
+a worker's report reaches the admitted parent as a typed idle notice: a `101`
+step whose message (`114.4`) has sender `system`, recipient and `12.6` = the
+parent, child `12.4` and kind `12.5 = 3`. its body `114.4.4` is the stock prefix
+`Subagent <child> has gone idle. This was the subagent's most recent response: `
+followed by the report. it counts only when an earlier planner called
+`invoke_subagent` once, with a non-empty ascii call id, and its generic result
+step (`5.4.1` = that call, `140.2.3.9.5.1` = `140.2.6.2.2.1` = the child) created
+that child. the transcript row must frame exactly that body in stock's system
+message wrapper with the row's timestamp. capture then keeps exactly one `peer`
+text record with a `report` delivery attributed to the child (`sender_id`). its
+text, sender, id and digest are fixed by the transcript row alone; the database
+only proves who sent it, so its call and message ids never enter the record, and
+a database rewrite that keeps the proof cannot move them. read keeps the native
+step as a content-free gap. any other notice, sender, prefix, framing, id
+encoding or an empty report is a gap. a transcript system message ahead of its database row is retried
+(boundary uncertain), never a gap that might later change. the
+specimen reports equal the child's own final planner text. a message the child
+sends itself (`send_message`), a failed or killed child, and a human message into
+a child have no specimen and are not reports.
+a top-level conversation (no parent, depth zero, default source) may run a named
+primary agent, such as skid's `skid-file-research`. its launch brief at step 0 keeps
+its exact text with speaker `unknown`. the native role says only that it entered as
+explicit input. it does not say whether a human or a caller's machine wrote it.
+skid and jarvis write their briefs by machine, so the brief must never be owner
+speech. on the two qualified specimens the envelope body equals both raw native
+input copies byte for byte. a later explicit input to a named primary is a gap,
+because its author need not be the brief's. the archive records no launcher. a
+caller that holds its own seal joins by native id and brief digest.
+
+the source is the indexed conversation's
+`brain/<uuid>/.system_generated/logs/transcript_full.jsonl`. every complete
+step supplies a consecutive zero-based index. only a done explicit user input
+with an unambiguous request envelope or a done planner response with visible
+string content carries speech. framing consumes exactly one newline on either
+side of the request. other whitespace survives. host sections, reasoning,
+arguments and tool results have no retained body. other complete step shapes
+produce a content-free unsupported gap. the short transcript and search bodies
+cannot supply missing originals.
+
+the conversation-scoped cursor is `step:<native index>:<prefix sha256>`. the
+prefix hashes the ordered binary native digests through that index. rewriting
+an admitted projection changes the cursor at that step and its successors.
+a step that is not `DONE` and has a later step is history: failed tools stay
+`ERROR` and launched background commands stay `RUNNING` permanently on 1.5.25.
+it becomes a content-free gap.
+
+the step count comes from `conversations/<uuid>.db`, the native step store:
+`steps.idx` must run from zero without gaps. the summary index's `step_count` is
+derived and is never read. on 2026-12-05 stock rewrote it below the native steps
+(6 to 3, 4 to 0) under unchanged transcripts and databases, which stalled capture.
+the database's last execution is closed when its highest `executor_metadata`
+row names the last step in `data.3` and that step's execution (`metadata.12`) in
+`data.9`. qualified terminal states in `data.1` are 4 (close), 2 (cancel), and
+9 on a completed user-input step (`step_type=14`, `status=3`). stock emitted
+`TERMINAL_CUSTOM_HOOK` for the latter when it refused a subsequent invocation.
+a database with no steps or executor rows and an idle summary can be complete
+with no head. stock either has an empty transcript or has created the brain
+directory without its first `.system_generated` directory. inventory rechecks
+that empty shape. a missing transcript in an existing log directory stays
+unavailable. zero steps with any executor row stays pending.
+a transcript step beyond the database count is boundary uncertain. so is a
+count or close that changes during the transcript read. an incomplete line, a
+non-`DONE` final step, a transcript behind the database, or a last step outside a
+closed execution leaves a readable prefix and a pending head. a missing database
+is `unavailable`. an idle summary, a stable source, a complete final line, the
+database count and its closed last execution together supply a head. an
+idle-looking conversation whose last step stock writes outside an execution has
+no specimen and stays pending. an archive head identifies a source boundary. the log supplies no verified turn linkage or
+assignment completion reason.
+
+### agy assignment reconciliation
+
+`antigravity_assignment.reconcile` and its console script
+`provider-runtime-agy-assignment` answer one question for skid: did the fresh
+conversation it launched with a claimed brief finish with an exact native answer?
+one json request carries the home, conversation id, brief digest, the original
+execution's `Stop` hook, any witnessed next user invocation, and a byte offset into the final. the response is
+`pending`, `completed` or `unknown` with a closed reason set. the final is returned
+as base64 pages of at most 32 KiB with its digest and archive occurrence id.
+
+the transcript cannot link steps to an execution, so the reconciler also reads
+`conversations/<uuid>.db` read-only. on the pinned 1.5.25 binary, user input
+(`step_type 14`, format 0) holds identical raw bytes at `step_payload.19.2` and
+`19.3.1`; a visible planner answer (`step_type 15`, format 0) holds identical bytes
+at `20.1` and `20.8`; `steps.metadata.12` and `executor_metadata.data.9` name the
+native execution; `data.3` names its terminal step and `data.1` is 4 on a normal
+close and 2 when cancelled. these numbers are observations, not a published
+contract. a divergent copy or an unexpected shape is `unsupported`.
+
+`completed` requires all of:
+- the conversation is top level: no parent, depth zero, default source.
+- step 0 is the brief. the archive reads it with the same bytes, as the owner
+  request of an ordinary conversation, or as text of an `unknown` speaker under a
+  named primary.
+- the original execution owns every step through its terminal step.
+- between root and final, only send-immediately input, or a planner naming exactly
+  one call (`step_payload.20.7.2`) to `run_command` or `read_file`, followed by its
+  generic (`132`) result. that result is either done (status 3, no background task)
+  or denied by a pre-tool hook (status 7, both `error_details` copies beginning
+  `tool call denied by pre-tool hook`).
+- a close with `fullyIdle` and `NO_TOOL_CALL` whose input digest names the
+  execution's last user input.
+- an idle, caught-up transcript matching the database length, or a verified
+  boundary between the original execution and a later invocation as described below.
+- a final planner with no tool call, whose archive assistant text equals the
+  native answer.
+
+a hook denial is host policy. a human refusal of a native permission was never
+observed, so it matches neither outcome and is `unknown`. so are other tools,
+several calls in one response, system messages such as a background completion,
+and background tasks. a stock send-immediately correction joins the execution
+and is reported as steering. after the original stop, a denied successor
+invocation identifies a possible boundary by its user-step index and digest.
+the native database must close the original execution immediately before that
+step and assign every subsequent step to another execution. the transcript must
+reach the original final and reproduce its exact bytes. then the reader can
+seal that final even while later work remains open. an unverified second
+execution stays `unknown`; an incomplete transcript stays pending.
