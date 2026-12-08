@@ -11,7 +11,18 @@ from typing import Any
 
 from .errors import SessionMismatch
 
-PROJECTION = 1
+PANE_OUTPUT = "pane-output"
+
+
+def projection_version(provider: object) -> int:
+    return 3 if provider == "codex" else 1
+
+
+def item_projection_version(provider: object, kind: object) -> int:
+    # Unchanged Codex item bodies keep their existing citation offsets.
+    if provider == "codex" and kind not in ("commandExecution", "fileChange"):
+        return 2
+    return projection_version(provider)
 
 
 def block(
@@ -27,11 +38,68 @@ def block(
             "turn": turn,
             "item": item,
             "itemKind": kind,
-            "projection": PROJECTION,
+            "projection": item_projection_version(provider, kind),
             **({"cutoff": cutoff} if cutoff else {}),
         },
         "visibleText": visible_text(text),
     }
+
+
+def item_position(row: dict[str, Any], *, allow_legacy: bool = False) -> tuple[str, ...] | None:
+    """The native occurrence independent of its current cutoff or displayed slice."""
+    source = row.get("source")
+    if not isinstance(source, dict) or source.get("kind") != "item":
+        return None
+    version = source.get("projection")
+    provider = source.get("provider")
+    current = item_projection_version(provider, source.get("itemKind"))
+    if (
+        type(version) is not int
+        or version != current
+        and not (allow_legacy and provider == "codex" and 0 < version < current)
+        or row.get("id") != source.get("item")
+    ):
+        return None
+    parts: list[str] = []
+    for key in ("provider", "thread", "turn", "item", "itemKind"):
+        value = source.get(key)
+        if not isinstance(value, str) or not value:
+            return None
+        parts.append(value)
+    if "nativeThread" in source:
+        child = source["nativeThread"]
+        if not isinstance(child, str) or not child or child == parts[1] or parts[0] != "codex":
+            return None
+        parts.append(child)
+    return tuple(parts)
+
+
+def retained_position(row: dict[str, Any]) -> tuple[str, ...] | None:
+    """Validate a saved position, including known older Codex item versions."""
+    source = row.get("source")
+    if not isinstance(source, dict) or source.get("kind") != PANE_OUTPUT:
+        return item_position(row, allow_legacy=True)
+    provider, thread = source.get("provider"), source.get("thread")
+    ident, work = row.get("id"), row.get("workId", "")
+    if (
+        source.keys() != {"kind", "provider", "thread"}
+        or row.get("sealed") is not False
+        or provider not in ("claude", "codex")
+        or not isinstance(thread, str)
+        or not thread
+        or not isinstance(work, str)
+        or not isinstance(ident, str)
+        or not re.fullmatch(r"pane-output:[0-9a-f]{32}", ident)
+    ):
+        return None
+    return provider, thread, work, ident
+
+
+def in_conversation(row: dict[str, Any], thread: str) -> dict[str, Any]:
+    source = row["source"]
+    if source.get("provider") != "codex" or source.get("thread") == thread:
+        return row
+    return {**row, "source": {**source, "nativeThread": source["thread"], "thread": thread}}
 
 
 def visible_text(text: str) -> str:
@@ -43,6 +111,25 @@ def visible_text(text: str) -> str:
 
 def display_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def codex_file_change(item: dict[str, Any], *, streaming: bool) -> str:
+    match item.get("status"):
+        case "completed" | "inProgress" as status:
+            pending = status == "inProgress"
+            if pending and not (streaming and item.get("changes")):
+                return "Patch application in progress"
+            changes = [f"{change['path']}\n{change['diff']}" for change in item["changes"]]
+            if pending:
+                # Cancellation can end the turn without a final item event.
+                return "\n".join(["Proposed patch", *changes])
+            return "\n".join(filter(None, [*changes, item.get("_output")]))
+        case "declined":
+            return "Patch application declined"
+        case "failed":
+            return "Failed to apply patch"
+        case _:
+            return "Patch application status unavailable"
 
 
 def tool_content(content: object) -> str:
@@ -57,7 +144,7 @@ def tool_content(content: object) -> str:
         match part:
             case {"type": "text" | "inputText", "text": str(text)}:
                 shown.append(text)
-            case {"type": "image" | "image_url" | "inputImage"}:
+            case {"type": "image" | "image_url" | "inputImage" | "localImage"}:
                 shown.append("[image]")
             case {"type": "document"}:
                 shown.append("[document]")

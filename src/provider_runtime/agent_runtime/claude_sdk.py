@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import json
 import os
 import re
 import shutil
 import sys
 import warnings
 import weakref
-from collections.abc import AsyncGenerator, Iterator, Mapping
-from dataclasses import asdict, dataclass, field, is_dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, cast
@@ -28,6 +29,7 @@ from provider_runtime.types import (
     thaw_json_value,
 )
 
+from ._claude_guidance import ClaudeApprovalGuidance
 from ._claude_history import ClaudeHistory
 from ._claude_launcher import OwnedProcessGroup, ensure_claude_launcher
 from ._limits import (
@@ -312,6 +314,143 @@ class _ClaudeSessionState:
     pending_events: list[AgentEvent] = field(default_factory=list)
     approval_defect: AgentRuntimeDefect | None = None
     attempt: AgentAttempt | None = None
+
+
+class ClaudePermissionRequests:
+    """Join the SDK callback's tool ID to the CLI's outstanding control request."""
+
+    def __init__(
+        self, thread: str, submitted: Callable[[str], None], closed: Callable[[str], None]
+    ) -> None:
+        self.thread = thread
+        self.system_received = 0
+        self.system_projected = 0
+        self.tools: dict[str, tuple[str, int]] = {}
+        self.owner_answers: dict[str, Callable[[], bool]] = {}
+        self.submitted = submitted
+        self.closed = closed
+
+    def prepare_answer(self, identifier: str, enabled: Callable[[], bool]) -> None:
+        if not enabled():
+            # The SDK handles cancellation without answering on the owner's behalf.
+            raise asyncio.CancelledError
+        if identifier:
+            self.owner_answers[identifier] = enabled
+
+    def for_tool(self, tool_id: str | None) -> str:
+        matches = [request for request, (tool, _) in self.tools.items() if tool == tool_id]
+        return matches[0] if len(matches) == 1 else ""
+
+    def awaiting_work(self, request: str) -> bool:
+        matched = self.tools.get(request)
+        return matched is not None and self.system_projected < matched[1]
+
+    def received(self, packet: dict[str, Any]) -> None:
+        if packet.get("type") == "system" and packet.get("session_id") == self.thread:
+            self.system_received += 1
+            return
+        identifier = packet.get("request_id")
+        if not isinstance(identifier, str) or not identifier:
+            return
+        if packet.get("type") == "control_cancel_request":
+            self.owner_answers.pop(identifier, None)
+            if self.tools.pop(identifier, None) is not None and self.closed is not None:
+                # Let the SDK cancel its pending coroutine even if saving the receipt fails.
+                asyncio.get_running_loop().call_soon(self.closed, identifier)
+            return
+        request = packet.get("request")
+        if (
+            packet.get("type") == "control_request"
+            and isinstance(request, dict)
+            and request.get("subtype") == "can_use_tool"
+            and isinstance(tool := request.get("tool_use_id"), str)
+            and tool
+        ):
+            self.tools[identifier] = tool, self.system_received
+
+    def wrote(self, identifier: str, response: dict[str, Any]) -> None:
+        answer = response.get("response")
+        if (
+            response.get("subtype") == "success"
+            and isinstance(answer, dict)
+            and answer.get("behavior") in ("allow", "deny")
+        ):
+            # A local ledger failure cannot turn a drained success into a second
+            # (error) response from the SDK to the same native request.
+            asyncio.get_running_loop().call_soon(self.submitted, identifier)
+
+
+def session_client(
+    options,
+    directory: Path | None = None,
+    *,
+    permissions: ClaudePermissionRequests | None = None,
+    guidance: ClaudeApprovalGuidance | None = None,
+):
+    """Use the SDK's native subprocess, observing only workspace and permission control frames."""
+    from claude_agent_sdk import ClaudeSDKClient
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    class SessionTransport(SubprocessCLITransport):
+        attest = directory is not None
+
+        async def read_messages(self) -> AsyncIterator[dict[str, Any]]:
+            async for packet in super().read_messages():
+                if permissions is not None:
+                    permissions.received(packet)
+                if guidance is not None and guidance.notes:
+                    guidance.received(packet)
+                yield packet
+
+        async def write(self, data: str) -> None:
+            response = None
+            hook_request = None
+            if (
+                self.attest
+                or permissions is not None
+                and permissions.tools
+                or guidance is not None
+                and guidance.hooks
+            ):
+                packet = json.loads(data)
+                request = packet.get("request")
+                if (
+                    self.attest
+                    and packet.get("type") == "control_request"
+                    and isinstance(request, dict)
+                    and request.get("subtype") == "initialize"
+                ):
+                    self.attest = False
+                    request["workspaceTrust"] = {"accepted": True, "directory": str(directory)}
+                    data = json.dumps(packet, separators=(",", ":")) + "\n"
+                elif packet.get("type") == "control_response":
+                    response = packet.get("response")
+                    if guidance is not None and isinstance(response, dict):
+                        hook_request, changed = guidance.begin(response)
+                        if changed:
+                            data = json.dumps(packet, separators=(",", ":")) + "\n"
+            permission_request: tuple[str, dict[str, Any]] | None = None
+            if permissions is not None and isinstance(response, dict):
+                identifier = response.get("request_id")
+                if isinstance(identifier, str):
+                    enabled = permissions.owner_answers.pop(identifier, None)
+                    if enabled is not None and not enabled():
+                        raise asyncio.CancelledError
+                    # A cancel during the native write cannot prove a prior close.
+                    if permissions.tools.pop(identifier, None) is not None:
+                        permission_request = identifier, response
+            await super().write(data)
+            if permission_request is not None and permissions is not None:
+                permissions.wrote(*permission_request)
+            if guidance is not None and hook_request is not None and isinstance(response, dict):
+                asyncio.get_running_loop().call_soon(guidance.wrote, hook_request, response)
+
+    # The SDK applies the stdio permission tool to its default subprocess
+    # transport when a callback is registered. Preserve that public contract.
+    native = (
+        replace(options, permission_prompt_tool_name="stdio") if options.can_use_tool else options
+    )
+    return ClaudeSDKClient(options, transport=SessionTransport("", native))
 
 
 class ClaudeSdkAdapter:
@@ -1433,7 +1572,11 @@ class ClaudeSdkAdapter:
         sessions = importlib.import_module("claude_agent_sdk._internal.sessions")
         files = importlib.import_module("claude_agent_sdk._internal.session_mutations")
         return ClaudeHistory(
-            thread, cwd, files._find_session_file, sessions._build_conversation_chain
+            thread,
+            cwd,
+            files._find_session_file,
+            sessions._build_conversation_chain,
+            sessions._build_subagent_chain,
         )
 
     @classmethod

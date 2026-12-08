@@ -1218,11 +1218,11 @@ def _codex_allowance(
     elif reached == "rate_limit_reached" and allowed is False:
         if funded:
             return "credits_available", None
-        return "included_exhausted", _allowance_reset(snapshot)
+        return "included_exhausted", codex_quota_reset(snapshot)
     raise ProtocolDefect("Codex did not report a classified included allowance")
 
 
-def _allowance_reset(snapshot: dict[str, object]) -> datetime | None:
+def codex_quota_reset(snapshot: dict[str, object]) -> datetime | None:
     resets: set[int] = set()
     for key in ("primary", "secondary"):
         window = snapshot.get(key)

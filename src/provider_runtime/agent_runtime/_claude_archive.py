@@ -25,6 +25,7 @@ from ._archive_codec import (
     timestamp,
 )
 from ._claude_deliveries import ClaudeDeliveries
+from ._claude_guidance import retained_guidance
 from ._limits import _MAX_MESSAGE_BYTES
 from .archive import (
     MEMORY_TOOL_NAMES,
@@ -554,6 +555,20 @@ def row_events(
     if kind == "attachment":
         attachment = object_value(native.get("attachment"))
         attachment_kind = string(attachment.get("type"), limit=256)
+        if guidance := retained_guidance(attachment):
+            append(
+                "",
+                "host",
+                "context",
+                guidance,
+                {
+                    "context_kind": "other",
+                    "native_name": attachment_kind,
+                    "tool_use_id": attachment["toolUseID"],
+                },
+                attachment,
+            )
+            return values
         context_fields = {
             "environment": ("environment", ("snapshot",)),
             "prompt_snapshot": ("instructions", ("systemPrompt",)),
