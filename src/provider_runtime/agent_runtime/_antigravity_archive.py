@@ -73,19 +73,19 @@ def version(st: os.stat_result) -> tuple[int, ...]:
 
 
 @lru_cache(maxsize=1)
-def check_binary(path: Path, expected: tuple[int, ...]) -> None:
+def check_binary(path: Path, expected: tuple[int, ...], digest: str = _STOCK_SHA256) -> None:
     with path.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != _STOCK_SHA256:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise ArchiveError("unsupported")
         if version(os.fstat(stream.fileno())) != expected:
             raise ArchiveError("unavailable")
 
 
-def store(home: ArchiveHome) -> Path:
+def store(home: ArchiveHome, digest: str = _STOCK_SHA256) -> Path:
     # The stock installation is separate from the enrolled home and any launch wrapper.
     binary = Path.home() / ".local/bin/agy"
     try:
-        check_binary(binary, version(binary.stat()))
+        check_binary(binary, version(binary.stat()), digest)
         return home.state_root.resolve(strict=True) / "antigravity-cli"
     except OSError:
         raise ArchiveError("unavailable") from None

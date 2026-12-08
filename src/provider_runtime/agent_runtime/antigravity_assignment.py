@@ -63,6 +63,7 @@ _HOOK_DENIAL = b"tool call denied by pre-tool hook"
 _CLOSED = 4  # every sampled normal close
 _CANCELLED = 2  # the sampled ctrl-c close
 _FINAL_CHUNK_BYTES = 32768
+_FIRST_INPUT_STOCK = "93b6fadddee610cb6f2f2831e561b4f0b5b4c3994776113f53dcb7b963c338a0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,12 +360,10 @@ class _CloseInput(_Closed):
     lastUserInputSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class _Request(_Closed):
+class _NativeInput(_Closed):
     home: str = Field(min_length=1, max_length=4096)
     conversationId: str
     briefSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    close: _CloseInput | None = None
-    finalOffset: int = Field(default=0, ge=0)
 
     @field_validator("conversationId")
     @classmethod
@@ -379,6 +378,48 @@ class _Request(_Closed):
         if not value.startswith("/") or "\0" in value:
             raise ValueError("home must be absolute")
         return value
+
+
+class _Request(_NativeInput):
+    close: _CloseInput | None = None
+    finalOffset: int = Field(default=0, ge=0)
+
+
+class _FirstInput(_NativeInput):
+    kind: Literal["first-input"]
+
+
+def _first_input(request: _FirstInput) -> dict:
+    """Observe the persisted root independently of later model execution or tools."""
+    try:
+        root = codec.store(ArchiveHome("antigravity", Path(request.home)), _FIRST_INPUT_STOCK)
+        with codec.conversation(root, request.conversationId) as db:
+            first = db.execute(
+                "SELECT idx, step_type, step_format, step_payload FROM steps ORDER BY idx LIMIT 1"
+            ).fetchone()
+        if first is None:
+            return _error("unavailable")
+        index, kind, form, payload = first
+        content = _field(payload, 19, 2)
+        if (index, kind, form) != (0, _USER_INPUT, 0) or not isinstance(content, bytes):
+            return _error("unsupported")
+        if (
+            content != _field(payload, 19, 3, 1)
+            or hashlib.sha256(content).hexdigest() != request.briefSha256
+        ):
+            return _error("source_conflict")
+    except ArchiveError as error:
+        return _error(
+            error.code if error.code in ("unsupported", "source_conflict") else "unavailable"
+        )
+    return {
+        "ok": True,
+        "result": {
+            "conversationId": request.conversationId,
+            "sha256": request.briefSha256,
+            "stepIndex": 0,
+        },
+    }
 
 
 def _error(code: str) -> dict:
@@ -441,17 +482,22 @@ def _respond(request: _Request) -> dict:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--first-input-pin"]:
+        print(_FIRST_INPUT_STOCK)
+        return
     try:
         encoded = sys.stdin.buffer.read(65537)
         if len(encoded) > 65536:
             raise ValueError("input exceeds bounds")
-        request = _Request.model_validate(
-            json.loads(encoded, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        data = json.loads(
+            encoded, object_pairs_hook=_unique_object, parse_constant=_reject_constant
         )
+        new_input = isinstance(data, dict) and "kind" in data
+        request = _FirstInput.model_validate(data) if new_input else _Request.model_validate(data)
     except (ValueError, ValidationError, UnicodeError, RecursionError):
         response = _error("rejected")
     else:
-        response = _respond(request)
+        response = _first_input(request) if isinstance(request, _FirstInput) else _respond(request)
     output = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
     if len(output) > 65536:
         response = _error("unsupported")
